@@ -30,7 +30,7 @@ from pathlib import Path
 
 MYSQL = shutil.which("mariadb")
 CONSUMER_SOURCE = Path(os.environ.get("COUPON_E2E_CONSUMER_SOURCE", "/opt/tkb-v2/consumer/server.py"))
-MERCHANT_SOURCE = Path("/opt/tkb-v2/merchant/server.py")
+MERCHANT_SOURCE = Path(os.environ.get("COUPON_E2E_MERCHANT_SOURCE", "/opt/tkb-v2/merchant/server.py"))
 CURRENT_STAGE = "preflight"
 
 
@@ -489,6 +489,7 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
             and len(verification_code) == 8,
             "consumer redemption-intent API",
         )
+        expect(redemption_id.startswith("rdm_"), "redemption.id uses rdm_ identifier")
         replay_intent_status, replay_intent_body = http_json(
             consumer_port, "POST", intent_path, headers=intent_headers
         )
@@ -509,17 +510,20 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
         merchant_login = {"login_id": merchant_login, "password": merchant_password}
         merchant_login_headers = {"X-Forwarded-Proto": "https"}
         bad_login_status, _ = http_json(
-            merchant_port, "POST", "/api/merchant/auth/login",
+            merchant_port, "POST", "/api/v1/business/auth/login",
             {"login_id": merchant_login["login_id"], "password": merchant_password + "-wrong"},
             merchant_login_headers,
         )
-        expect(bad_login_status == 401, "merchant wrong password 401")
+        expect(bad_login_status == 401, "merchant business login alias wrong password 401")
         merchant_status, merchant_body = http_json(
-            merchant_port, "POST", "/api/merchant/auth/login", merchant_login, merchant_login_headers
+            merchant_port, "POST", "/api/v1/business/auth/login", merchant_login, merchant_login_headers
         )
         merchant_token = merchant_body.get("access_token")
-        expect(merchant_status == 200 and isinstance(merchant_token, str) and bool(merchant_token), "merchant valid PBKDF2 login")
-        confirm_path = "/api/merchant/redemptions/" + urllib.parse.quote(redemption_id, safe="") + "/confirm"
+        expect(
+            merchant_status == 200 and isinstance(merchant_token, str) and bool(merchant_token),
+            "merchant business login alias valid PBKDF2 credentials",
+        )
+        confirm_path = "/api/v1/business/redemptions/" + urllib.parse.quote(redemption_id, safe="") + "/confirm"
         confirm_payload = {"verification_code": verification_code, "store_pin": wrong_pin}
         wrong_ref_status, wrong_ref_body = http_json(
             merchant_port, "POST", confirm_path, confirm_payload,
@@ -538,7 +542,7 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
                 "Idempotency-Key": str(uuid.uuid4()),
             },
         )
-        expect(wrong_pin_status == 401 and get_error_code(wrong_pin_body) == "INVALID_STORE_PIN", "wrong store PIN rejected and recorded")
+        expect(wrong_pin_status == 401 and get_error_code(wrong_pin_body) == "INVALID_STORE_PIN", "business confirmation wrong store PIN rejected and recorded")
         confirm_key = str(uuid.uuid4())
         confirm_status, confirm_body = http_json(
             merchant_port, "POST", confirm_path,
@@ -551,7 +555,7 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
         )
         expect(
             confirm_status == 200 and confirm_body.get("redemption", {}).get("status") == "redeemed",
-            "merchant PIN confirmation redeems coupon",
+            "business confirmation alias redeems rdm_ redemption",
         )
         confirm_replay_status, _ = http_json(
             merchant_port, "POST", confirm_path,

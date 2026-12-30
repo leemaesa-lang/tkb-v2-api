@@ -1,16 +1,43 @@
 #!/usr/bin/env python3
+"""Proposed replacement merchant API for 5102.
+
+Run with /opt/tkb-v2/merchant/.venv/bin/python so mysql.connector is available.
+This file is a proposal only; it never connects to a database until served.
+
+Integration note: the verification-code digest and format must remain byte-for-
+byte compatible with the consumer implementation in coupon_api_v1_consumer.py.
+
+Integration gap: coupons/coupon_api_rules have no contract-defined v1 rules
+writer. This module deliberately does not add one. Existing legacy coupon draft
+creation/publication is retained, but it does not create coupon_api_rules rows.
+"""
+
+import base64
+import binascii
+import hashlib
+import hmac
 import json
 import os
 import re
-import subprocess
+import time
+import uuid
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 
+import mysql.connector
+
 ENV_PATH = "/opt/tkb-v2/merchant/.env"
-ALLOWED_KEYS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_PASS", "DB_NAME", "APP_PORT"}
+DB_KEYS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_PASS", "DB_NAME", "APP_PORT"}
+MAX_BODY_BYTES = 65536
+JWT_TTL_SECONDS = 900
+IDEMPOTENCY_TTL_HOURS = 24
+PBKDF2_MIN_ITERATIONS = 210000
+PBKDF2_MAX_ITERATIONS = 2000000
 
 
 def load_config():
+    """Load only the six established DB/listener settings; never print values."""
     config = {}
     with open(ENV_PATH, encoding="utf-8") as env_file:
         for raw_line in env_file:
@@ -19,17 +46,18 @@ def load_config():
                 continue
             key, value = line.split("=", 1)
             key, value = key.strip(), value.strip()
-            if key not in ALLOWED_KEYS:
+            if key not in DB_KEYS:
                 continue
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
             config[key] = value
-
-    missing = [key for key in ALLOWED_KEYS if not config.get(key)]
+    missing = [key for key in DB_KEYS if not config.get(key)]
     if missing:
         raise RuntimeError("Missing required .env keys: " + ", ".join(sorted(missing)))
-
-    db_port, app_port = int(config["DB_PORT"]), int(config["APP_PORT"])
+    try:
+        db_port, app_port = int(config["DB_PORT"]), int(config["APP_PORT"])
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Invalid port in .env") from exc
     if not 1 <= db_port <= 65535 or not 1 <= app_port <= 65535:
         raise RuntimeError("Invalid port in .env")
     config["DB_PORT"], config["APP_PORT"] = str(db_port), str(app_port)
@@ -38,180 +66,679 @@ def load_config():
 
 CFG = load_config()
 APP_PORT = int(CFG["APP_PORT"])
+MERCHANT_JWT_SECRET = os.environ.get("MERCHANT_JWT_SECRET", "")
+REDEMPTION_CODE_SECRET = os.environ.get("REDEMPTION_CODE_SECRET", "")
 
 
-def sql_text(value):
-    encoded = str(value).encode("utf-8").hex()
-    return "CONVERT(X'" + encoded + "' USING utf8mb4) COLLATE utf8mb4_unicode_ci"
+class ApiError(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+        self.message = message
 
 
-def run_sql(sql):
-    env = os.environ.copy()
-    env["MYSQL_PWD"] = CFG["DB_PASS"]
-    result = subprocess.run(
-        [
-            "mariadb", "--batch", "--skip-column-names", "--raw",
-            "--default-character-set=utf8mb4", "--connect-timeout=5",
-            "-h", CFG["DB_HOST"], "-P", CFG["DB_PORT"],
-            "-u", CFG["DB_USER"], CFG["DB_NAME"], "-e", sql,
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=True,
+class TokenExpiredError(Exception):
+    pass
+
+
+def db_connect():
+    return mysql.connector.connect(
+        host=CFG["DB_HOST"],
+        port=int(CFG["DB_PORT"]),
+        user=CFG["DB_USER"],
+        password=CFG["DB_PASS"],
+        database=CFG["DB_NAME"],
+        autocommit=False,
+        connection_timeout=5,
     )
-    return result.stdout.splitlines()
+
+
+def b64url_encode(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise ValueError("bad token")
+    return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+
+
+def issue_token(auth_id, merchant_ref):
+    if not MERCHANT_JWT_SECRET or len(MERCHANT_JWT_SECRET.encode("utf-8")) < 32:
+        raise RuntimeError("authentication configuration unavailable")
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    claims = {
+        "role": "merchant",
+        "sub": str(auth_id),
+        "merchant_ref": merchant_ref,
+        "iat": now,
+        "exp": now + JWT_TTL_SECONDS,
+        "jti": b64url_encode(os.urandom(16)),
+    }
+    encode = lambda value: b64url_encode(
+        json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    )
+    signing_input = encode(header) + "." + encode(claims)
+    signature = hmac.new(
+        MERCHANT_JWT_SECRET.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256
+    ).digest()
+    return signing_input + "." + b64url_encode(signature)
+
+
+def verify_token(raw_header):
+    if not MERCHANT_JWT_SECRET or len(MERCHANT_JWT_SECRET.encode("utf-8")) < 32:
+        raise ValueError("auth unavailable")
+    if not isinstance(raw_header, str) or not raw_header.startswith("Bearer "):
+        raise ValueError("unauthorized")
+    parts = raw_header[7:].split(".")
+    if len(parts) != 3:
+        raise ValueError("unauthorized")
+    signing_input = (parts[0] + "." + parts[1]).encode("ascii")
+    supplied_sig = b64url_decode(parts[2])
+    expected_sig = hmac.new(
+        MERCHANT_JWT_SECRET.encode("utf-8"), signing_input, hashlib.sha256
+    ).digest()
+    header = json.loads(b64url_decode(parts[0]).decode("utf-8"))
+    claims = json.loads(b64url_decode(parts[1]).decode("utf-8"))
+    if not isinstance(header, dict) or header.get("alg") != "HS256" or header.get("typ") != "JWT":
+        raise ValueError("unauthorized")
+    if not hmac.compare_digest(supplied_sig, expected_sig):
+        raise ValueError("unauthorized")
+    if not isinstance(claims, dict) or claims.get("role") != "merchant":
+        raise ValueError("unauthorized")
+    auth_id = claims.get("sub")
+    merchant_ref = claims.get("merchant_ref")
+    if not isinstance(auth_id, str) or not re.fullmatch(r"[1-9][0-9]*", auth_id):
+        raise ValueError("unauthorized")
+    if not isinstance(merchant_ref, str) or not merchant_ref or len(merchant_ref) > 64:
+        raise ValueError("unauthorized")
+    if int(claims.get("exp", 0)) <= int(time.time()):
+        raise TokenExpiredError()
+    return {"auth_id": int(auth_id), "merchant_ref": merchant_ref}
+
+
+def parse_password_hash(encoded):
+    """Parse pbkdf2_sha256$iterations$base64salt$base64digest."""
+    if not isinstance(encoded, str):
+        raise ValueError("invalid hash")
+    fields = encoded.split("$")
+    if len(fields) != 4 or fields[0] != "pbkdf2_sha256":
+        raise ValueError("invalid hash")
+    iterations = int(fields[1])
+    salt = base64.b64decode(fields[2], validate=True)
+    expected = base64.b64decode(fields[3], validate=True)
+    if not PBKDF2_MIN_ITERATIONS <= iterations <= PBKDF2_MAX_ITERATIONS:
+        raise ValueError("invalid hash")
+    if len(salt) < 16 or len(expected) != hashlib.sha256().digest_size:
+        raise ValueError("invalid hash")
+    return iterations, salt, expected
+
+
+def password_matches(password, encoded):
+    iterations, salt, expected = parse_password_hash(encoded)
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(actual, expected)
+
+
+def _verification_code_digest(code):
+    """Must match consumer verification_code_digest() exactly."""
+    if not REDEMPTION_CODE_SECRET or len(REDEMPTION_CODE_SECRET.encode("utf-8")) < 32:
+        raise RuntimeError("redemption configuration unavailable")
+    return hmac.new(
+        REDEMPTION_CODE_SECRET.encode("utf-8"), b"verification-code:" + code.encode("ascii"), hashlib.sha256
+    ).hexdigest()
+
+
+def _request_fingerprint(redemption_id, verification_code, store_pin):
+    """Keyed fingerprint only; plaintext secrets are never stored in idempotency data."""
+    if not MERCHANT_JWT_SECRET or len(MERCHANT_JWT_SECRET.encode("utf-8")) < 32:
+        raise RuntimeError("authentication configuration unavailable")
+    canonical = json.dumps(
+        [str(redemption_id), verification_code, store_pin],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    key = MERCHANT_JWT_SECRET.encode("utf-8")
+    return hmac.new(key, b"merchant-confirm-fingerprint-v1\0" + canonical, hashlib.sha256).hexdigest()
+
+
+def _error_payload(code, message, nested=True):
+    if nested:
+        return {"error": {"code": code, "message": message}}
+    return {"error": code}
 
 
 class Handler(BaseHTTPRequestHandler):
+    server_version = "MerchantCouponAPI/1"
+    sys_version = ""
+
+    # Never log request paths, bodies, headers, credentials, PINs, or codes.
+    def log_message(self, fmt, *args):
+        return
+
     def send_json(self, status, payload):
-        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(body)
 
-    def read_json(self):
+    def send_error_obj(self, status, code, message, nested=True):
+        return self.send_json(status, _error_payload(code, message, nested))
+
+    def read_json(self, required=True):
+        raw_length = self.headers.get("Content-Length", "0")
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError as exc:
-            raise ValueError("Invalid content length") from exc
-        if length < 0 or length > 65536:
-            raise ValueError("Invalid request size")
+            length = int(raw_length)
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "INVALID_REQUEST", "Invalid request body.") from exc
+        if length < 0 or length > MAX_BODY_BYTES or (required and length == 0):
+            raise ApiError(400, "INVALID_REQUEST", "Invalid request body.")
         if length == 0:
             return {}
-        data = json.loads(self.rfile.read(length))
-        if not isinstance(data, dict):
-            raise ValueError("JSON body must be an object")
-        return data
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ApiError(400, "INVALID_REQUEST", "Invalid JSON request body.") from exc
+        if not isinstance(body, dict):
+            raise ApiError(400, "INVALID_REQUEST", "A JSON object is required.")
+        return body
 
-    def merchant_ref(self, body=None):
-        value = self.headers.get("X-Merchant-Ref")
-        if not value and isinstance(body, dict):
-            value = body.get("merchant_ref")
-        if not isinstance(value, str):
-            return ""
-        return value.strip()
+    def require_actor(self):
+        try:
+            actor = verify_token(self.headers.get("Authorization", ""))
+        except TokenExpiredError:
+            raise ApiError(401, "TOKEN_EXPIRED", "Merchant access token has expired.")
+        except ValueError:
+            raise ApiError(401, "AUTH_REQUIRED", "A valid merchant access token is required.")
+        for supplied in (self.headers.get("X-Merchant-Ref"),):
+            if supplied is not None and supplied.strip() != actor["merchant_ref"]:
+                raise ApiError(403, "STORE_ACCESS_DENIED", "Store access denied.")
+        return actor
+
+    @staticmethod
+    def check_body_store(body, actor):
+        if "merchant_ref" in body:
+            supplied = body.get("merchant_ref")
+            if not isinstance(supplied, str) or supplied.strip() != actor["merchant_ref"]:
+                raise ApiError(403, "STORE_ACCESS_DENIED", "Store access denied.")
 
     def do_GET(self):
         path = urlparse(self.path).path
         if path == "/health":
             return self.send_json(200, {"ok": True})
         if path != "/api/coupons":
-            return self.send_json(404, {"error": "not_found"})
-
-        merchant_ref = self.merchant_ref()
-        if not merchant_ref:
-            return self.send_json(401, {"error": "merchant_ref_required"})
-
-        sql = (
-            "SELECT JSON_OBJECT(" 
-            "'id', id, 'merchant_ref', merchant_ref, 'title', title, "
-            "'status', status, 'created_at', created_at) "
-            "FROM coupons WHERE merchant_ref = " + sql_text(merchant_ref) + " ORDER BY id DESC;"
-        )
+            return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
         try:
-            rows = run_sql(sql)
-            coupons = [json.loads(row) for row in rows if row.strip()]
-            return self.send_json(200, {"coupons": coupons})
-        except (OSError, subprocess.SubprocessError, ValueError):
-            return self.send_json(500, {"error": "database_error"})
+            actor = self.require_actor()
+            conn = db_connect()
+            try:
+                cur = conn.cursor(dictionary=True)
+                cur.execute(
+                    "SELECT id, merchant_ref, title, status, created_at "
+                    "FROM coupons WHERE merchant_ref=%s ORDER BY id DESC",
+                    (actor["merchant_ref"],),
+                )
+                rows = cur.fetchall()
+                conn.commit()
+                cur.close()
+            finally:
+                conn.close()
+            return self.send_json(200, {"coupons": rows})
+        except ApiError as exc:
+            return self.send_error_obj(exc.status, exc.code, exc.message, nested=False)
+        except Exception:
+            return self.send_error_obj(500, "DATABASE_ERROR", "Database operation failed.", nested=False)
 
     def do_POST(self):
         path = urlparse(self.path).path
-        redeem_match = re.fullmatch(r"/api/merchant/coupon-claims/([0-9]+)/redeem", path)
+        if path in ("/api/merchant/auth/login", "/api/v1/business/auth/login"):
+            return self.handle_login()
+
+        # The former claim-based confirmation flow is disabled explicitly.
+        legacy_redeem = re.fullmatch(r"/api/merchant/coupon-claims/[^/]+/redeem", path)
+        if legacy_redeem:
+            try:
+                self.require_actor()
+            except ApiError as exc:
+                return self.send_error_obj(exc.status, exc.code, exc.message, nested=False)
+            return self.send_error_obj(
+                410, "LEGACY_REDEMPTION_DISABLED",
+                "This redemption endpoint is disabled; use the redemption confirmation endpoint.",
+                nested=False,
+            )
+
+        confirm_match = re.fullmatch(
+            r"/api/(?:merchant/redemptions|v1/business/redemptions)/([^/]+)/confirm", path
+        )
+        if confirm_match:
+            return self.handle_confirm(confirm_match.group(1))
+
+        try:
+            actor = self.require_actor()
+            body = self.read_json(required=False)
+            self.check_body_store(body, actor)
+        except ApiError as exc:
+            return self.send_error_obj(exc.status, exc.code, exc.message, nested=False)
+
         publish_match = re.fullmatch(r"/api/coupons/([0-9]+)/publish", path)
         if publish_match:
-            merchant_ref = self.merchant_ref()
-            if not merchant_ref:
-                return self.send_json(401, {"error": "merchant_ref_required"})
-
-            coupon_id = int(publish_match.group(1))
-            select_sql = (
-                "SELECT status FROM coupons WHERE id = " + str(coupon_id)
-                + " AND merchant_ref = " + sql_text(merchant_ref) + ";"
-            )
-            try:
-                rows = run_sql(select_sql)
-                if not rows or not rows[0].strip():
-                    return self.send_json(404, {"error": "not_found"})
-
-                status = rows[0].strip()
-                if status == "published":
-                    return self.send_json(200, {"status": "published"})
-                if status != "draft":
-                    return self.send_json(409, {"error": "invalid_status"})
-
-                update_sql = (
-                    "UPDATE coupons SET status='published' WHERE id=" + str(coupon_id)
-                    + " AND merchant_ref=" + sql_text(merchant_ref)
-                    + " AND status='draft'; SELECT ROW_COUNT();"
-                )
-                update_rows = run_sql(update_sql)
-                affected = int(update_rows[-1].strip()) if update_rows else 0
-                if affected == 1:
-                    return self.send_json(200, {"status": "published"})
-
-                rows = run_sql(select_sql)
-                if not rows or not rows[0].strip():
-                    return self.send_json(404, {"error": "not_found"})
-                if rows[0].strip() == "published":
-                    return self.send_json(200, {"status": "published"})
-                return self.send_json(409, {"error": "invalid_status"})
-            except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-                return self.send_json(503, {"error": "database_error"})
-
-        if path != "/api/coupons" and not redeem_match:
-            return self.send_json(404, {"error": "not_found"})
-
-        try:
-            body = self.read_json()
-        except (ValueError, json.JSONDecodeError):
-            return self.send_json(400, {"error": "invalid_json"})
-
-        merchant_ref = self.merchant_ref(body)
-        if not merchant_ref:
-            return self.send_json(401, {"error": "merchant_ref_required"})
-
+            return self.handle_legacy_publish(actor, int(publish_match.group(1)))
         if path == "/api/coupons":
-            title = body.get("title")
-            if not isinstance(title, str):
-                return self.send_json(400, {"error": "title_required"})
-            title = title.strip()
-            if not title or len(title) > 120:
-                return self.send_json(400, {"error": "invalid_title"})
+            return self.handle_legacy_create_coupon(actor, body)
+        return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
 
-            sql = (
-                "INSERT INTO coupons (merchant_ref, title, status, created_at) VALUES ("
-                + sql_text(merchant_ref) + ", " + sql_text(title)
-                + ", 'draft', NOW()); SELECT LAST_INSERT_ID();"
-            )
-            try:
-                rows = run_sql(sql)
-                coupon_id = int(rows[-1].strip())
-                return self.send_json(201, {"id": coupon_id, "status": "draft"})
-            except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-                return self.send_json(500, {"error": "database_error"})
-
-        claim_id = int(redeem_match.group(1))
-        sql = (
-            "UPDATE coupon_claims AS cc "
-            "JOIN coupons AS c ON c.id = cc.coupon_id "
-            "SET cc.status = 'redeemed' "
-            "WHERE cc.id = " + str(claim_id)
-            + " AND c.merchant_ref = " + sql_text(merchant_ref)
-            + " AND cc.status = 'claimed'; SELECT ROW_COUNT();"
-        )
+    def handle_login(self):
+        peer = getattr(self, "client_address", ("", 0))[0]
+        forwarded_proto = self.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
+        if peer not in {"127.0.0.1", "::1"} or forwarded_proto != "https":
+            return self.send_error_obj(403, "SECURE_TRANSPORT_REQUIRED", "HTTPS is required.")
         try:
-            rows = run_sql(sql)
-            affected = int(rows[-1].strip()) if rows else 0
-            if affected == 1:
-                return self.send_json(200, {"updated": True})
-            return self.send_json(409, {"updated": False})
-        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-            return self.send_json(500, {"error": "database_error"})
+            body = self.read_json(required=True)
+            if set(body) != {"login_id", "password"}:
+                raise ApiError(400, "INVALID_REQUEST", "login_id and password are required.")
+            login_id, password = body.get("login_id"), body.get("password")
+            if (not isinstance(login_id, str) or not login_id.strip() or len(login_id) > 128
+                    or not isinstance(password, str) or not password or len(password) > 1024):
+                raise ApiError(400, "INVALID_REQUEST", "login_id and password are required.")
+            if not MERCHANT_JWT_SECRET or len(MERCHANT_JWT_SECRET.encode("utf-8")) < 32:
+                raise ApiError(503, "AUTH_UNAVAILABLE", "Authentication is unavailable.")
+            conn = db_connect()
+        except ApiError as exc:
+            return self.send_error_obj(exc.status, exc.code, exc.message)
+        except Exception:
+            return self.send_error_obj(503, "AUTH_UNAVAILABLE", "Authentication is unavailable.")
+
+        try:
+            cur = conn.cursor(dictionary=True)
+            cur.execute(
+                "SELECT id, login_id, merchant_ref, password_hash, is_active, "
+                "failed_login_attempts, login_locked_until "
+                "FROM merchant_store_auth WHERE login_id=%s FOR UPDATE",
+                (login_id.strip(),),
+            )
+            account = cur.fetchone()
+            if not account or not account["is_active"]:
+                conn.rollback()
+                return self.send_error_obj(401, "AUTH_REQUIRED", "Invalid login credentials.")
+
+            # Expired lock resets the counter before a fresh attempt.
+            cur.execute(
+                "SELECT (login_locked_until IS NOT NULL AND login_locked_until > UTC_TIMESTAMP()) AS locked, "
+                "(login_locked_until IS NOT NULL AND login_locked_until <= UTC_TIMESTAMP()) AS lock_expired "
+                "FROM merchant_store_auth WHERE id=%s",
+                (account["id"],),
+            )
+            lock_state = cur.fetchone()
+            if lock_state["locked"]:
+                conn.commit()
+                return self.send_error_obj(401, "LOGIN_LOCKED", "Login is temporarily locked.")
+            if lock_state["lock_expired"]:
+                cur.execute(
+                    "UPDATE merchant_store_auth SET failed_login_attempts=0, login_locked_until=NULL WHERE id=%s",
+                    (account["id"],),
+                )
+
+            try:
+                matched = password_matches(password, account["password_hash"])
+            except (ValueError, TypeError, binascii.Error):
+                conn.rollback()
+                return self.send_error_obj(503, "AUTH_UNAVAILABLE", "Authentication is unavailable.")
+
+            if not matched:
+                cur.execute(
+                    "UPDATE merchant_store_auth "
+                    "SET failed_login_attempts=failed_login_attempts+1, "
+                    "login_locked_until=CASE WHEN failed_login_attempts+1 >= 5 "
+                    "THEN UTC_TIMESTAMP()+INTERVAL 15 MINUTE ELSE login_locked_until END "
+                    "WHERE id=%s",
+                    (account["id"],),
+                )
+                cur.execute(
+                    "SELECT failed_login_attempts >= 5 AS locked FROM merchant_store_auth WHERE id=%s",
+                    (account["id"],),
+                )
+                locked = bool(cur.fetchone()["locked"])
+                conn.commit()  # Persist failed-attempt counter even though response is 401.
+                return self.send_error_obj(
+                    401, "LOGIN_LOCKED" if locked else "AUTH_REQUIRED",
+                    "Login is temporarily locked." if locked else "Invalid login credentials.",
+                )
+
+            cur.execute(
+                "UPDATE merchant_store_auth SET failed_login_attempts=0, login_locked_until=NULL WHERE id=%s",
+                (account["id"],),
+            )
+            token = issue_token(account["id"], account["merchant_ref"])
+            conn.commit()
+            return self.send_json(200, {"access_token": token, "token_type": "Bearer", "expires_in": JWT_TTL_SECONDS})
+        except Exception:
+            conn.rollback()
+            return self.send_error_obj(503, "AUTH_UNAVAILABLE", "Authentication is unavailable.")
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+            conn.close()
+
+    def handle_confirm(self, redemption_id):
+        try:
+            actor = self.require_actor()
+            body = self.read_json(required=True)
+            self.check_body_store(body, actor)
+            code = body.get("verification_code")
+            pin = body.get("store_pin")
+            if not isinstance(code, str) or not re.fullmatch(r"[A-Z2-7]{8}", code):
+                raise ApiError(400, "INVALID_VERIFICATION_CODE", "verification_code format is invalid.")
+            if not isinstance(pin, str) or not re.fullmatch(r"[0-9]{4}", pin):
+                raise ApiError(400, "INVALID_PIN_FORMAT", "store_pin must be four digits.")
+            idem_key = self.headers.get("Idempotency-Key", "")
+            try:
+                parsed_key = uuid.UUID(idem_key)
+            except (ValueError, AttributeError):
+                raise ApiError(400, "INVALID_IDEMPOTENCY_KEY", "A UUID Idempotency-Key is required.")
+            if str(parsed_key) != idem_key.lower():
+                raise ApiError(400, "INVALID_IDEMPOTENCY_KEY", "A UUID Idempotency-Key is required.")
+            if not REDEMPTION_CODE_SECRET:
+                raise ApiError(503, "REDEMPTION_UNAVAILABLE", "Redemption confirmation is unavailable.")
+            request_hash = _request_fingerprint(redemption_id, code, pin)
+            code_digest = _verification_code_digest(code)
+            conn = db_connect()
+        except ApiError as exc:
+            return self.send_error_obj(exc.status, exc.code, exc.message)
+        except Exception:
+            return self.send_error_obj(503, "REDEMPTION_UNAVAILABLE", "Redemption confirmation is unavailable.")
+
+        try:
+            cur = conn.cursor(dictionary=True)
+            # Revalidate the token subject and store relationship against the live auth row.
+            cur.execute(
+                "SELECT id, merchant_ref, store_pin_hash, is_active, failed_pin_attempts, pin_locked_until "
+                "FROM merchant_store_auth WHERE id=%s FOR UPDATE",
+                (actor["auth_id"],),
+            )
+            account = cur.fetchone()
+            if not account or not account["is_active"] or account["merchant_ref"] != actor["merchant_ref"]:
+                conn.rollback()
+                return self.send_error_obj(401, "AUTH_REQUIRED", "A valid merchant access token is required.")
+
+            # Reserve the key transactionally. Secrets appear only in the keyed fingerprint,
+            # never in request_hash or response_json as plaintext.
+            cur.execute(
+                "INSERT INTO idempotency_keys "
+                "(operation, actor_ref, idempotency_key, request_hash, response_status, response_json, expires_at) "
+                "VALUES (%s,%s,%s,%s,NULL,NULL,UTC_TIMESTAMP()+INTERVAL 24 HOUR) "
+                "ON DUPLICATE KEY UPDATE id=LAST_INSERT_ID(id)",
+                ("merchant_confirm", str(actor["auth_id"]), str(parsed_key), request_hash),
+            )
+            cur.execute(
+                "SELECT id, request_hash, response_status, response_json FROM idempotency_keys "
+                "WHERE operation=%s AND actor_ref=%s AND idempotency_key=%s FOR UPDATE",
+                ("merchant_confirm", str(actor["auth_id"]), str(parsed_key)),
+            )
+            idem = cur.fetchone()
+            if not hmac.compare_digest(idem["request_hash"], request_hash):
+                conn.rollback()
+                return self.send_error_obj(409, "IDEMPOTENCY_KEY_REUSED", "Idempotency-Key was used for a different request.")
+            if idem["response_status"] is not None:
+                saved = json.loads(idem["response_json"])
+                conn.commit()
+                return self.send_json(int(idem["response_status"]), saved)
+
+            cur.execute(
+                "SELECT r.redemption_id, r.consumer_coupon_id, r.coupon_id, r.merchant_ref, "
+                "r.verification_code_hash, r.status AS redemption_status, r.pin_attempts, r.expires_at, "
+                "(r.expires_at <= UTC_TIMESTAMP()) AS redemption_expired, "
+                "cc.status AS claim_status, c.merchant_ref AS coupon_merchant_ref, c.status AS coupon_status, "
+                "rules.api_status, rules.usage_starts_at, rules.usage_ends_at, "
+                "(rules.usage_starts_at > UTC_TIMESTAMP()) AS coupon_not_started, "
+                "(rules.usage_ends_at <= UTC_TIMESTAMP()) AS coupon_time_expired "
+                "FROM coupon_redemptions r "
+                "LEFT JOIN coupon_claims cc ON cc.id=r.consumer_coupon_id "
+                "LEFT JOIN coupons c ON c.id=r.coupon_id "
+                "LEFT JOIN coupon_api_rules rules ON rules.coupon_id=r.coupon_id "
+                "WHERE r.redemption_id=%s FOR UPDATE",
+                (redemption_id,),
+            )
+            redemption = cur.fetchone()
+            if not redemption:
+                conn.rollback()
+                return self.send_error_obj(404, "REDEMPTION_NOT_FOUND", "Redemption was not found.")
+            if (redemption["merchant_ref"] != actor["merchant_ref"]
+                    or redemption["coupon_merchant_ref"] != actor["merchant_ref"]):
+                conn.rollback()
+                return self.send_error_obj(403, "STORE_ACCESS_DENIED", "Store access denied.")
+            if redemption["redemption_status"] == "redeemed":
+                conn.rollback()
+                return self.send_error_obj(409, "ALREADY_REDEEMED", "This redemption is already complete.")
+            if redemption["redemption_status"] != "pending":
+                conn.rollback()
+                return self.send_error_obj(409, "REDEMPTION_NOT_PENDING", "This redemption is not pending.")
+            if redemption["redemption_expired"]:
+                cur.execute(
+                    "UPDATE coupon_redemptions SET status='expired' WHERE redemption_id=%s AND status='pending'",
+                    (redemption_id,),
+                )
+                expired_body = _error_payload("REDEMPTION_EXPIRED", "This redemption has expired.")
+                cur.execute(
+                    "UPDATE idempotency_keys SET response_status=409, response_json=%s "
+                    "WHERE id=%s AND response_status IS NULL",
+                    (json.dumps(expired_body, ensure_ascii=False, separators=(",", ":")), idem["id"]),
+                )
+                conn.commit()
+                return self.send_json(409, expired_body)
+
+            cur.execute(
+                "SELECT (pin_locked_until IS NOT NULL AND pin_locked_until > UTC_TIMESTAMP()) AS locked, "
+                "(pin_locked_until IS NOT NULL AND pin_locked_until <= UTC_TIMESTAMP()) AS lock_expired "
+                "FROM merchant_store_auth WHERE id=%s",
+                (actor["auth_id"],),
+            )
+            pin_lock = cur.fetchone()
+            if pin_lock["locked"]:
+                conn.rollback()
+                return self.send_error_obj(401, "INVALID_STORE_PIN", "Store PIN confirmation is temporarily locked.")
+            if pin_lock["lock_expired"]:
+                cur.execute(
+                    "UPDATE merchant_store_auth SET failed_pin_attempts=0, pin_locked_until=NULL WHERE id=%s",
+                    (actor["auth_id"],),
+                )
+                account["failed_pin_attempts"] = 0
+
+            # Confirmation/code failures increment the counter; persist that counter despite 401.
+            def failed_confirmation(code_error=False):
+                cur.execute(
+                    "UPDATE merchant_store_auth "
+                    "SET failed_pin_attempts=CASE WHEN pin_locked_until IS NOT NULL "
+                    "AND pin_locked_until<=UTC_TIMESTAMP() THEN 1 ELSE failed_pin_attempts+1 END, "
+                    "pin_locked_until=CASE WHEN (CASE WHEN pin_locked_until IS NOT NULL "
+                    "AND pin_locked_until<=UTC_TIMESTAMP() THEN 1 ELSE failed_pin_attempts+1 END)>=5 "
+                    "THEN UTC_TIMESTAMP()+INTERVAL 10 MINUTE ELSE NULL END WHERE id=%s",
+                    (actor["auth_id"],),
+                )
+                cur.execute(
+                    "UPDATE coupon_redemptions SET pin_attempts=pin_attempts+1 WHERE redemption_id=%s",
+                    (redemption_id,),
+                )
+                cur.execute(
+                    "SELECT failed_pin_attempts >= 5 AS locked FROM merchant_store_auth WHERE id=%s",
+                    (actor["auth_id"],),
+                )
+                locked_now = bool(cur.fetchone()["locked"])
+                if code_error:
+                    error_code = "INVALID_VERIFICATION_CODE"
+                    error_message = "Verification code is invalid."
+                else:
+                    error_code = "INVALID_STORE_PIN"
+                    error_message = "Store PIN confirmation is temporarily locked." if locked_now else "Store PIN is invalid."
+                error_body = _error_payload(error_code, error_message)
+                cur.execute(
+                    "UPDATE idempotency_keys SET response_status=401, response_json=%s "
+                    "WHERE id=%s AND response_status IS NULL",
+                    (json.dumps(error_body, ensure_ascii=False, separators=(",", ":")), idem["id"]),
+                )
+                conn.commit()
+                return self.send_json(401, error_body)
+
+            try:
+                stored_digest = str(redemption["verification_code_hash"]).lower()
+                supplied_digest = code_digest.lower()
+                code_ok = hmac.compare_digest(stored_digest, supplied_digest)
+            except (TypeError, ValueError):
+                code_ok = False
+            if not code_ok:
+                return failed_confirmation(code_error=True)
+
+            rules_status = redemption["api_status"]
+            if redemption["claim_status"] != "claimed":
+                conn.rollback()
+                return self.send_error_obj(409, "REDEMPTION_NOT_PENDING", "The coupon claim is not usable.")
+            if redemption["coupon_status"] != "published" or rules_status is None:
+                conn.rollback()
+                return self.send_error_obj(409, "COUPON_ENDED", "The coupon is not available for redemption.")
+            if rules_status == "paused":
+                conn.rollback()
+                return self.send_error_obj(409, "COUPON_PAUSED", "The coupon is paused.")
+            if rules_status == "ended" or redemption["coupon_time_expired"]:
+                conn.rollback()
+                return self.send_error_obj(409, "COUPON_EXPIRED", "The coupon usage period has ended.")
+            if rules_status == "scheduled" or redemption["coupon_not_started"]:
+                conn.rollback()
+                return self.send_error_obj(409, "COUPON_NOT_STARTED", "The coupon usage period has not started.")
+            if rules_status != "published":
+                conn.rollback()
+                return self.send_error_obj(409, "COUPON_ENDED", "The coupon is not available for redemption.")
+
+            try:
+                pin_ok = password_matches(pin, account["store_pin_hash"])
+            except (ValueError, TypeError, binascii.Error):
+                conn.rollback()
+                return self.send_error_obj(503, "REDEMPTION_UNAVAILABLE", "Redemption confirmation is unavailable.")
+            if not pin_ok:
+                return failed_confirmation(code_error=False)
+
+            # Both consumer-facing and redemption state changes commit atomically.
+            cur.execute(
+                "UPDATE coupon_redemptions SET status='redeemed', redeemed_at=UTC_TIMESTAMP() "
+                "WHERE redemption_id=%s AND status='pending'",
+                (redemption_id,),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return self.send_error_obj(409, "ALREADY_REDEEMED", "This redemption is already complete.")
+            cur.execute(
+                "UPDATE coupon_claims SET status='redeemed' "
+                "WHERE id=%s AND coupon_id=%s AND status='claimed'",
+                (redemption["consumer_coupon_id"], redemption["coupon_id"]),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return self.send_error_obj(409, "REDEMPTION_NOT_PENDING", "The coupon claim is not usable.")
+            cur.execute(
+                "UPDATE merchant_store_auth SET failed_pin_attempts=0, pin_locked_until=NULL WHERE id=%s",
+                (actor["auth_id"],),
+            )
+            cur.execute("SELECT UTC_TIMESTAMP() AS redeemed_at")
+            redeemed_at = (cur.fetchone()["redeemed_at"] + timedelta(hours=9)).strftime("%Y-%m-%dT%H:%M:%S+09:00")
+            success = {
+                "redemption": {
+                    "id": redemption["redemption_id"],
+                    "consumer_coupon_id": redemption["consumer_coupon_id"],
+                    "status": "redeemed",
+                    "redeemed_at": redeemed_at,
+                }
+            }
+            response_json = json.dumps(success, ensure_ascii=False, separators=(",", ":"))
+            cur.execute(
+                "UPDATE idempotency_keys SET response_status=200, response_json=%s "
+                "WHERE id=%s AND response_status IS NULL",
+                (response_json, idem["id"]),
+            )
+            conn.commit()
+            return self.send_json(200, success)
+        except Exception:
+            conn.rollback()
+            return self.send_error_obj(500, "INTERNAL_ERROR", "Redemption confirmation failed.")
+        finally:
+            try:
+                cur.close()
+            except Exception:
+                pass
+            conn.close()
+
+    def handle_legacy_create_coupon(self, actor, body):
+        title = body.get("title")
+        if not isinstance(title, str) or not title.strip() or len(title.strip()) > 120:
+            return self.send_error_obj(400, "INVALID_TITLE", "A title of 1 to 120 characters is required.", nested=False)
+        conn = None
+        try:
+            conn = db_connect()
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO coupons (merchant_ref, title, status, created_at) VALUES (%s,%s,'draft',UTC_TIMESTAMP())",
+                (actor["merchant_ref"], title.strip()),
+            )
+            coupon_id = cur.lastrowid
+            conn.commit()
+            cur.close()
+            return self.send_json(201, {"id": coupon_id, "status": "draft"})
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.send_error_obj(500, "DATABASE_ERROR", "Database operation failed.", nested=False)
+        finally:
+            if conn:
+                conn.close()
+
+    def handle_legacy_publish(self, actor, coupon_id):
+        conn = None
+        try:
+            conn = db_connect()
+            cur = conn.cursor(dictionary=True)
+            cur.execute(
+                "SELECT status FROM coupons WHERE id=%s AND merchant_ref=%s FOR UPDATE",
+                (coupon_id, actor["merchant_ref"]),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return self.send_error_obj(404, "NOT_FOUND", "Coupon was not found.", nested=False)
+            if row["status"] == "published":
+                conn.commit()
+                return self.send_json(200, {"status": "published"})
+            if row["status"] != "draft":
+                conn.rollback()
+                return self.send_error_obj(409, "INVALID_STATUS", "Coupon cannot be published.", nested=False)
+            cur.execute(
+                "UPDATE coupons SET status='published' WHERE id=%s AND merchant_ref=%s AND status='draft'",
+                (coupon_id, actor["merchant_ref"]),
+            )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return self.send_error_obj(409, "INVALID_STATUS", "Coupon cannot be published.", nested=False)
+            conn.commit()
+            return self.send_json(200, {"status": "published"})
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.send_error_obj(503, "DATABASE_ERROR", "Database operation failed.", nested=False)
+        finally:
+            if conn:
+                conn.close()
+
+    def do_PUT(self):
+        return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
+
+    def do_DELETE(self):
+        return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
+
+    def do_PATCH(self):
+        return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
 
 
 if __name__ == "__main__":
