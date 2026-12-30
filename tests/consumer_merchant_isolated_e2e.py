@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Isolated consumer-to-merchant coupon E2E for the deployed v1 handlers.
+"""Isolated consumer-to-merchant coupon E2E for the v1 handlers.
 
 Run on the server as OS root with the merchant venv Python. This creates a
 uniquely named temporary MariaDB schema and restricted user, inserts only
-synthetic fixtures, runs temporary copies of the current 5101/5102 source on
-127.0.0.1 ephemeral ports, exercises the real HTTP handlers, then stops both
+synthetic fixtures, runs temporary copies of the 5101/5102 source on 127.0.0.1
+ephemeral ports, exercises the HTTP handlers, then stops both
 processes and drops the temporary schema/user/files. It never connects to or
 copies the production tkb_v2 database and does not touch systemd, Nginx, CORS,
-or the deployed source files.
+or the deployed source files. Set COUPON_E2E_CONSUMER_SOURCE to test a candidate
+5101 file without installing it into the system service first.
 """
 import base64
 import hashlib
@@ -28,7 +29,7 @@ import uuid
 from pathlib import Path
 
 MYSQL = shutil.which("mariadb")
-CONSUMER_SOURCE = Path("/opt/tkb-v2/consumer/server.py")
+CONSUMER_SOURCE = Path(os.environ.get("COUPON_E2E_CONSUMER_SOURCE", "/opt/tkb-v2/consumer/server.py"))
 MERCHANT_SOURCE = Path("/opt/tkb-v2/merchant/server.py")
 CURRENT_STAGE = "preflight"
 
@@ -378,27 +379,41 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
         unauth_status, unauth_body = http_json(consumer_port, "GET", "/api/consumer/coupons")
         expect(unauth_status == 401 and get_error_code(unauth_body) == "AUTH_REQUIRED", "consumer unauthenticated request 401")
         login_payload = {"login_id": consumer_login, "password": consumer_password}
-        alias_status, alias_body = http_json(consumer_port, "POST", "/api/consumer/auth/login", login_payload)
-        alias_code = get_error_code(alias_body)
-        if alias_status == 401 and alias_code == "AUTH_REQUIRED":
-            print("consumer login alias /api/consumer/auth/login: NOT IMPLEMENTED by direct 5101 handler")
-        elif alias_status == 200 and alias_body.get("access_token"):
-            print("consumer login alias /api/consumer/auth/login: PASS")
-        else:
-            raise AssertionError("consumer login alias response mismatch")
+        secure_login_headers = {"X-Forwarded-Proto": "https"}
+        alias_status, alias_body = http_json(
+            consumer_port, "POST", "/api/consumer/auth/login", login_payload, secure_login_headers
+        )
+        alias_token = alias_body.get("access_token")
+        expect(
+            alias_status == 200 and isinstance(alias_token, str) and bool(alias_token),
+            "consumer login alias /api/consumer/auth/login",
+        )
+
+        alias_bad_status, _ = http_json(
+            consumer_port,
+            "POST",
+            "/api/consumer/auth/login",
+            {"login_id": consumer_login, "password": consumer_password + "-wrong"},
+            secure_login_headers,
+        )
+        expect(alias_bad_status == 401, "consumer login alias wrong password 401")
 
         status, body = http_json(
             consumer_port, "POST", "/api/v1/auth/login",
             {"login_id": consumer_login, "password": consumer_password + "-wrong"},
-            {"X-Forwarded-Proto": "https"},
+            secure_login_headers,
         )
-        expect(status == 401, "consumer wrong password 401")
+        expect(status == 401, "consumer legacy login wrong password 401")
         login_status, login_body = http_json(
             consumer_port, "POST", "/api/v1/auth/login", login_payload,
-            {"X-Forwarded-Proto": "https"},
+            secure_login_headers,
         )
-        consumer_token = login_body.get("access_token")
-        expect(login_status == 200 and isinstance(consumer_token, str) and bool(consumer_token), "consumer valid PBKDF2 login")
+        legacy_token = login_body.get("access_token")
+        expect(
+            login_status == 200 and isinstance(legacy_token, str) and bool(legacy_token),
+            "consumer legacy login backward compatibility",
+        )
+        consumer_token = alias_token
         consumer_headers = {"Authorization": "Bearer " + consumer_token}
 
         CURRENT_STAGE = "consumer coupon list/detail and request validation"
