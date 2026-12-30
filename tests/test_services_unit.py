@@ -109,6 +109,29 @@ class ConsumerApiTests(unittest.TestCase):
     def setUpClass(cls):
         cls.api = _load_module("consumer_unit_under_test", "consumer/server.py")
 
+    def test_database_uses_db_pass_from_consumer_env(self):
+        expected = object()
+        env = {
+            "DB_HOST": "db-unit-host",
+            "DB_PORT": "3307",
+            "DB_USER": "unit-user",
+            "DB_PASS": "unit-only-password",
+            "DB_NAME": "unit-db",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.api.mysql.connector, "connect", return_value=expected, create=True) as connect:
+                result = self.api.db()
+
+        self.assertIs(result, expected)
+        connect.assert_called_once_with(
+            host="db-unit-host",
+            port=3307,
+            user="unit-user",
+            password="unit-only-password",
+            database="unit-db",
+            autocommit=False,
+        )
+
     def test_login_issues_short_lived_jwt_accepted_by_actor(self):
         password = "unit-test-password"
         registry = json.dumps({

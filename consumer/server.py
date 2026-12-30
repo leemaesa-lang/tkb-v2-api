@@ -9,7 +9,7 @@ PORT = 5101
 def db():
     return mysql.connector.connect(
         host=os.environ["DB_HOST"], port=int(os.getenv("DB_PORT", "3306")),
-        user=os.environ["DB_USER"], password=os.environ["DB_PASSWORD"],
+        user=os.environ["DB_USER"], password=os.environ["DB_PASS"],
         database=os.environ["DB_NAME"], autocommit=False
     )
 
