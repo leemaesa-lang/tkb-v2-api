@@ -31,6 +31,9 @@ from pathlib import Path
 MYSQL = shutil.which("mariadb")
 CONSUMER_SOURCE = Path(os.environ.get("COUPON_E2E_CONSUMER_SOURCE", "/opt/tkb-v2/consumer/server.py"))
 MERCHANT_SOURCE = Path(os.environ.get("COUPON_E2E_MERCHANT_SOURCE", "/opt/tkb-v2/merchant/server.py"))
+MYSQL_SOCKET = os.environ.get("COUPON_E2E_MYSQL_SOCKET")
+DB_PORT = int(os.environ.get("COUPON_E2E_DB_PORT", "3306"))
+MEDIA_MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "20261231_coupon_media_fields.sql"
 CURRENT_STAGE = "preflight"
 
 
@@ -38,8 +41,11 @@ def root_sql(sql, check=True):
     if not MYSQL:
         raise RuntimeError("mariadb CLI unavailable")
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"}
+    command = [MYSQL, "--protocol=socket", "-uroot", "--batch", "--skip-column-names"]
+    if MYSQL_SOCKET:
+        command.extend(["--socket", MYSQL_SOCKET])
     result = subprocess.run(
-        [MYSQL, "--protocol=socket", "-uroot", "--batch", "--skip-column-names"],
+        command,
         input=sql,
         text=True,
         stdout=subprocess.PIPE,
@@ -282,13 +288,32 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
   UNIQUE KEY uq_merchant_store_auth_login (login_id),
   KEY idx_merchant_store_auth_ref (merchant_ref)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+CREATE TABLE `{db_name}`.campaigns (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  merchant_ref VARCHAR(64) NOT NULL,
+  title VARCHAR(120) NOT NULL,
+  body TEXT NOT NULL,
+  linked_coupon_id BIGINT UNSIGNED DEFAULT NULL,
+  community_placement ENUM('none','meeting_feed','meeting_detail') NOT NULL DEFAULT 'none',
+  linked_meeting_id BIGINT UNSIGNED DEFAULT NULL,
+  status ENUM('draft','published','ended','deleted') NOT NULL DEFAULT 'draft',
+  starts_at DATETIME DEFAULT NULL,
+  ends_at DATETIME DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  deleted_at DATETIME DEFAULT NULL,
+  PRIMARY KEY (id),
+  KEY idx_campaign_feed (status,starts_at,ends_at,id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 """
         root_sql(ddl)
+        CURRENT_STAGE = "additive coupon media migration"
+        migration = MEDIA_MIGRATION.read_text(encoding="utf-8")
+        root_sql(f"USE `{db_name}`;\n" + migration)
 
         CURRENT_STAGE = "synthetic fixture creation"
         mysql_connector = __import__("mysql.connector", fromlist=["connect"])
         db_conn = mysql_connector.connect(
-            host="127.0.0.1", port=3306, user=db_user, password=db_pass,
+            host="127.0.0.1", port=DB_PORT, user=db_user, password=db_pass,
             database=db_name, autocommit=True, connection_timeout=5,
         )
         cur = db_conn.cursor()
@@ -336,15 +361,17 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
         merchant_copy = merchant_dir / "server.py"
         consumer_copy.write_text(consumer_text.replace("PORT = 5101", f"PORT = {consumer_port}", 1), encoding="utf-8")
         consumer_extensions = CONSUMER_SOURCE.with_name("extensions.py")
+        consumer_community = CONSUMER_SOURCE.with_name("community.py")
         merchant_extensions = MERCHANT_SOURCE.with_name("extensions.py")
-        if not consumer_extensions.is_file() or not merchant_extensions.is_file():
+        if not consumer_extensions.is_file() or not consumer_community.is_file() or not merchant_extensions.is_file():
             raise RuntimeError("service extension module not found")
         (consumer_dir / "extensions.py").write_text(consumer_extensions.read_text(encoding="utf-8"), encoding="utf-8")
+        (consumer_dir / "community.py").write_text(consumer_community.read_text(encoding="utf-8"), encoding="utf-8")
         (merchant_dir / "extensions.py").write_text(merchant_extensions.read_text(encoding="utf-8"), encoding="utf-8")
         merchant_env_path = work / "merchant.env"
         merchant_env_path.write_text(
             "DB_HOST=127.0.0.1\n"
-            "DB_PORT=3306\n"
+            f"DB_PORT={DB_PORT}\n"
             f"DB_USER={db_user}\nDB_PASS={db_pass}\nDB_NAME={db_name}\nAPP_PORT={merchant_port}\n",
             encoding="utf-8",
         )
@@ -360,7 +387,7 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "LANG": "C.UTF-8",
             "DB_HOST": "127.0.0.1",
-            "DB_PORT": "3306",
+            "DB_PORT": str(DB_PORT),
             "DB_USER": db_user,
             "DB_PASS": db_pass,
             "DB_NAME": db_name,
@@ -428,6 +455,12 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
 
         CURRENT_STAGE = "consumer coupon list/detail and request validation"
         list_status, list_body = http_json(consumer_port, "GET", "/api/consumer/coupons", headers=consumer_headers)
+        if list_status != 200 or len(list_body.get("coupons", [])) != 5:
+            print(
+                "coupon list diagnostic: status=" + str(list_status)
+                + " error_code=" + str(get_error_code(list_body))
+                + " coupon_count=" + str(len(list_body.get("coupons", [])))
+            )
         expect(list_status == 200 and len(list_body.get("coupons", [])) == 5, "consumer coupon list API")
         detail_status, detail_body = http_json(
             consumer_port, "GET", f"/api/consumer/coupons/{usable_coupon_id}", headers=consumer_headers
@@ -602,8 +635,122 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
         )
         expect(usable_box_status == 200 and usable_box.get("items") == [], "redeemed coupon no longer appears usable")
 
+        CURRENT_STAGE = "coupon media create/edit/publish and consumer round-trip"
+        media_headers = {"Authorization": "Bearer " + merchant_token, "X-Merchant-Ref": merchant_ref}
+        image_url = "https://media.qa.invalid/coupon/qa-e2e-image.jpg"
+        video_url = "https://media.qa.invalid/coupon/qa-e2e-video.mp4"
+        thumbnail_url = "https://media.qa.invalid/coupon/qa-e2e-video-thumb.jpg"
+        create_status, create_body = http_json(
+            merchant_port, "POST", "/api/coupons",
+            {"title": "qa-e2e-media-" + tag, "image_url": image_url}, media_headers,
+        )
+        media_coupon_id = create_body.get("id")
+        expect(
+            create_status == 201 and isinstance(media_coupon_id, int)
+            and create_body.get("image_url") == image_url and create_body.get("video_url") is None
+            and create_body.get("thumbnail_url") is None,
+            "merchant creates media coupon with null defaults",
+        )
+        patch_status, patch_body = http_json(
+            merchant_port, "PATCH", f"/api/coupons/{media_coupon_id}",
+            {"image_url": image_url, "video_url": video_url, "thumbnail_url": thumbnail_url}, media_headers,
+        )
+        edited = patch_body.get("coupon", {})
+        expect(
+            patch_status == 200 and (edited.get("image_url"), edited.get("video_url"), edited.get("thumbnail_url"))
+            == (image_url, video_url, thumbnail_url),
+            "merchant edits and re-reads all media URLs",
+        )
+        merchant_detail_status, merchant_detail_body = http_json(
+            merchant_port, "GET", f"/api/coupons/{media_coupon_id}", headers=media_headers
+        )
+        merchant_coupon = merchant_detail_body.get("coupon", {})
+        expect(
+            merchant_detail_status == 200
+            and (merchant_coupon.get("image_url"), merchant_coupon.get("video_url"), merchant_coupon.get("thumbnail_url"))
+            == (image_url, video_url, thumbnail_url),
+            "merchant detail returns persisted media URLs",
+        )
+        # The legacy coupon writer does not author v1.1 rules. Add only synthetic
+        # rules inside this disposable schema so consumer detail/claim can run.
         db_conn = __import__("mysql.connector", fromlist=["connect"]).connect(
-            host="127.0.0.1", port=3306, user=db_user, password=db_pass,
+            host="127.0.0.1", port=DB_PORT, user=db_user, password=db_pass,
+            database=db_name, autocommit=True, connection_timeout=5,
+        )
+        cur = db_conn.cursor()
+        cur.execute(
+            "INSERT INTO coupon_api_rules "
+            "(coupon_id,api_status,usage_starts_at,usage_ends_at,description,benefit,store_id,store_name,store_address,stock_limit) "
+            "VALUES (%s,'published',DATE_SUB(UTC_TIMESTAMP(),INTERVAL 1 HOUR),DATE_ADD(UTC_TIMESTAMP(),INTERVAL 1 DAY),%s,%s,%s,%s,%s,20)",
+            (media_coupon_id, "isolated media fixture", "media test", "qa-media-store", "QA Media Store", "Sandbox only"),
+        )
+        db_conn.close()
+        db_conn = None
+        publish_status, publish_body = http_json(
+            merchant_port, "POST", f"/api/coupons/{media_coupon_id}/publish", {}, media_headers
+        )
+        expect(publish_status == 200 and publish_body.get("status") == "published", "merchant publishes media coupon")
+
+        media_list_status, media_list_body = http_json(
+            consumer_port, "GET", "/api/consumer/coupons", headers=consumer_headers
+        )
+        media_list_item = next((x for x in media_list_body.get("coupons", []) if x.get("id") == media_coupon_id), {})
+        expect(
+            media_list_status == 200
+            and (media_list_item.get("image_url"), media_list_item.get("video_url"), media_list_item.get("thumbnail_url"))
+            == (image_url, video_url, thumbnail_url),
+            "consumer coupon list returns identical media URLs",
+        )
+        media_detail_status, media_detail_body = http_json(
+            consumer_port, "GET", f"/api/consumer/coupons/{media_coupon_id}", headers=consumer_headers
+        )
+        media_detail = media_detail_body.get("coupon", {})
+        expect(
+            media_detail_status == 200
+            and (media_detail.get("image_url"), media_detail.get("video_url"), media_detail.get("thumbnail_url"))
+            == (image_url, video_url, thumbnail_url),
+            "consumer coupon detail returns identical media URLs",
+        )
+        media_claim_status, media_claim_body = http_json(
+            consumer_port, "POST", f"/api/consumer/coupons/{media_coupon_id}/claims",
+            headers=dict(consumer_headers, **{"Idempotency-Key": str(uuid.uuid4())}),
+        )
+        media_claim_id = media_claim_body.get("claim", {}).get("consumer_coupon_id")
+        expect(media_claim_status == 201 and isinstance(media_claim_id, int), "consumer claims media coupon for wallet test")
+        media_wallet_status, media_wallet_body = http_json(
+            consumer_port, "GET", "/api/consumer/me/coupons?status=usable", headers=consumer_headers
+        )
+        media_wallet_item = next((x for x in media_wallet_body.get("items", []) if x.get("consumer_coupon_id") == media_claim_id), {})
+        expect(
+            media_wallet_status == 200
+            and (media_wallet_item.get("image_url"), media_wallet_item.get("video_url"), media_wallet_item.get("thumbnail_url"))
+            == (image_url, video_url, thumbnail_url),
+            "consumer coupon box returns identical media URLs",
+        )
+        db_conn = __import__("mysql.connector", fromlist=["connect"]).connect(
+            host="127.0.0.1", port=DB_PORT, user=db_user, password=db_pass,
+            database=db_name, autocommit=True, connection_timeout=5,
+        )
+        cur = db_conn.cursor()
+        cur.execute(
+            "INSERT INTO campaigns "
+            "(merchant_ref,title,body,linked_coupon_id,community_placement,status,created_at) "
+            "VALUES (%s,%s,%s,%s,'none','published',UTC_TIMESTAMP())",
+            (merchant_ref, "qa-e2e media feed " + tag, "isolated media feed fixture", media_coupon_id),
+        )
+        db_conn.close()
+        db_conn = None
+        feed_status, feed_body = http_json(consumer_port, "GET", "/api/consumer/feed", headers=consumer_headers)
+        feed_item = next((x for x in feed_body.get("items", []) if x.get("linked_coupon_id") == media_coupon_id), {})
+        expect(
+            feed_status == 200
+            and (feed_item.get("image_url"), feed_item.get("video_url"), feed_item.get("thumbnail_url"))
+            == (image_url, video_url, thumbnail_url),
+            "consumer feed campaign returns linked coupon media URLs",
+        )
+
+        db_conn = __import__("mysql.connector", fromlist=["connect"]).connect(
+            host="127.0.0.1", port=DB_PORT, user=db_user, password=db_pass,
             database=db_name, autocommit=True, connection_timeout=5,
         )
         cur = db_conn.cursor(dictionary=True)
@@ -681,7 +828,10 @@ if __name__ == "__main__":
         signal.signal(signal.SIGHUP, handle_signal)
     try:
         main()
+    except AssertionError as exc:
+        # Assertion labels are fixed test text and contain no credentials or payloads.
+        print("FAIL at phase: " + CURRENT_STAGE + " (" + str(exc) + ")")
+        sys.exit(1)
     except Exception as exc:
-        # Error details are intentionally suppressed; the current phase is safe to report.
         print("FAIL at phase: " + CURRENT_STAGE + " (" + type(exc).__name__ + ")")
         sys.exit(1)

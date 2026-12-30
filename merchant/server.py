@@ -24,7 +24,7 @@ import time
 import uuid
 from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import mysql.connector
 
@@ -74,6 +74,31 @@ CFG = load_config()
 APP_PORT = int(CFG["APP_PORT"])
 MERCHANT_JWT_SECRET = os.environ.get("MERCHANT_JWT_SECRET", "")
 REDEMPTION_CODE_SECRET = os.environ.get("REDEMPTION_CODE_SECRET", "")
+
+MEDIA_FIELDS = ("image_url", "video_url", "thumbnail_url")
+MAX_MEDIA_URL_LENGTH = 2048
+
+
+def normalize_media_url(value):
+    """Accept nullable HTTP(S) URLs or safe root-relative paths only."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ApiError(400, "INVALID_MEDIA_URL", "Media URL must be a string or null.")
+    value = value.strip()
+    if not value:
+        return None
+    if len(value) > MAX_MEDIA_URL_LENGTH or any(ord(ch) < 32 or ch.isspace() for ch in value):
+        raise ApiError(400, "INVALID_MEDIA_URL", "Media URL is invalid.")
+    if value.startswith("/"):
+        if value.startswith("//") or "\\" in value:
+            raise ApiError(400, "INVALID_MEDIA_URL", "Media URL is invalid.")
+        return value
+    parsed = urlsplit(value)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None):
+        raise ApiError(400, "INVALID_MEDIA_URL", "Media URL must use HTTP or HTTPS.")
+    return value
 
 
 class ApiError(Exception):
@@ -278,7 +303,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         if path == "/health":
             return self.send_json(200, {"ok": True})
-        if path != "/api/coupons":
+        detail_match = re.fullmatch(r"/api/coupons/([0-9]+)", path)
+        if path != "/api/coupons" and not detail_match:
             try:
                 actor = self.require_actor()
                 if extensions.dispatch(self, "GET", path, parsed.query, actor, db_connect):
@@ -293,16 +319,32 @@ class Handler(BaseHTTPRequestHandler):
             conn = db_connect()
             try:
                 cur = conn.cursor(dictionary=True)
-                cur.execute(
-                    "SELECT id, merchant_ref, title, status, created_at "
-                    "FROM coupons WHERE merchant_ref=%s ORDER BY id DESC",
-                    (actor["merchant_ref"],),
-                )
-                rows = cur.fetchall()
+                if detail_match:
+                    cur.execute(
+                        "SELECT id, merchant_ref, title, status, created_at, "
+                        "image_url, video_url, thumbnail_url FROM coupons "
+                        "WHERE id=%s AND merchant_ref=%s",
+                        (int(detail_match.group(1)), actor["merchant_ref"]),
+                    )
+                    row = cur.fetchone()
+                    rows = None
+                else:
+                    cur.execute(
+                        "SELECT id, merchant_ref, title, status, created_at, "
+                        "image_url, video_url, thumbnail_url "
+                        "FROM coupons WHERE merchant_ref=%s ORDER BY id DESC",
+                        (actor["merchant_ref"],),
+                    )
+                    rows = cur.fetchall()
+                    row = None
                 conn.commit()
                 cur.close()
             finally:
                 conn.close()
+            if detail_match:
+                if not row:
+                    return self.send_error_obj(404, "NOT_FOUND", "Coupon was not found.", nested=False)
+                return self.send_json(200, {"coupon": row})
             return self.send_json(200, {"coupons": rows})
         except ApiError as exc:
             return self.send_error_obj(exc.status, exc.code, exc.message, nested=False)
@@ -700,18 +742,69 @@ class Handler(BaseHTTPRequestHandler):
         title = body.get("title")
         if not isinstance(title, str) or not title.strip() or len(title.strip()) > 120:
             return self.send_error_obj(400, "INVALID_TITLE", "A title of 1 to 120 characters is required.", nested=False)
+        try:
+            media = {field: normalize_media_url(body.get(field)) for field in MEDIA_FIELDS}
+        except ApiError as exc:
+            return self.send_error_obj(exc.status, exc.code, exc.message, nested=False)
         conn = None
         try:
             conn = db_connect()
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO coupons (merchant_ref, title, status, created_at) VALUES (%s,%s,'draft',UTC_TIMESTAMP())",
-                (actor["merchant_ref"], title.strip()),
+                "INSERT INTO coupons "
+                "(merchant_ref, title, status, created_at, image_url, video_url, thumbnail_url) "
+                "VALUES (%s,%s,'draft',UTC_TIMESTAMP(),%s,%s,%s)",
+                (actor["merchant_ref"], title.strip(), media["image_url"], media["video_url"], media["thumbnail_url"]),
             )
             coupon_id = cur.lastrowid
             conn.commit()
             cur.close()
-            return self.send_json(201, {"id": coupon_id, "status": "draft"})
+            return self.send_json(201, {"id": coupon_id, "status": "draft", **media})
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.send_error_obj(500, "DATABASE_ERROR", "Database operation failed.", nested=False)
+        finally:
+            if conn:
+                conn.close()
+
+    def handle_legacy_update_coupon(self, actor, coupon_id, body):
+        supplied = set(body)
+        if not supplied or supplied - set(MEDIA_FIELDS):
+            return self.send_error_obj(400, "INVALID_REQUEST", "At least one supported media field is required.", nested=False)
+        try:
+            media = {field: normalize_media_url(body[field]) for field in MEDIA_FIELDS if field in supplied}
+        except ApiError as exc:
+            return self.send_error_obj(exc.status, exc.code, exc.message, nested=False)
+        conn = None
+        try:
+            conn = db_connect()
+            cur = conn.cursor(dictionary=True)
+            cur.execute(
+                "SELECT status FROM coupons WHERE id=%s AND merchant_ref=%s FOR UPDATE",
+                (coupon_id, actor["merchant_ref"]),
+            )
+            row = cur.fetchone()
+            if not row:
+                conn.rollback()
+                return self.send_error_obj(404, "NOT_FOUND", "Coupon was not found.", nested=False)
+            if row["status"] != "draft":
+                conn.rollback()
+                return self.send_error_obj(409, "INVALID_STATUS", "Only draft coupons can be edited.", nested=False)
+            assignments = ", ".join(field + "=%s" for field in media)
+            cur.execute(
+                "UPDATE coupons SET " + assignments + " WHERE id=%s AND merchant_ref=%s AND status='draft'",
+                tuple(media.values()) + (coupon_id, actor["merchant_ref"]),
+            )
+            cur.execute(
+                "SELECT id,merchant_ref,title,status,created_at,image_url,video_url,thumbnail_url "
+                "FROM coupons WHERE id=%s AND merchant_ref=%s",
+                (coupon_id, actor["merchant_ref"]),
+            )
+            updated = cur.fetchone()
+            conn.commit()
+            cur.close()
+            return self.send_json(200, {"coupon": updated})
         except Exception:
             if conn:
                 conn.rollback()
@@ -763,6 +856,18 @@ class Handler(BaseHTTPRequestHandler):
         return self.dispatch_extension_method("DELETE")
 
     def do_PATCH(self):
+        parsed = urlparse(self.path)
+        match = re.fullmatch(r"/api/coupons/([0-9]+)", parsed.path)
+        if match:
+            try:
+                actor = self.require_actor()
+                body = self.read_json(required=True)
+                self.check_body_store(body, actor)
+                return self.handle_legacy_update_coupon(actor, int(match.group(1)), body)
+            except ApiError as exc:
+                return self.send_error_obj(exc.status, exc.code, exc.message, nested=False)
+            except Exception:
+                return self.send_error_obj(500, "DATABASE_ERROR", "Database operation failed.", nested=False)
         return self.dispatch_extension_method("PATCH")
 
     def dispatch_extension_method(self, method):

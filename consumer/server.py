@@ -460,7 +460,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             cur = conn.cursor(dictionary=True)
             cur.execute(
-                "SELECT id, title, status, created_at FROM coupons "
+                "SELECT id, title, status, created_at, image_url, video_url, thumbnail_url FROM coupons "
                 "WHERE status='published' ORDER BY created_at DESC"
             )
             rows = cur.fetchall()
@@ -480,6 +480,7 @@ class Handler(BaseHTTPRequestHandler):
             cur = conn.cursor(dictionary=True)
             cur.execute(
                 "SELECT c.id, c.title, c.status AS base_status, c.created_at, "
+                "c.image_url, c.video_url, c.thumbnail_url, "
                 "r.coupon_id AS rules_coupon_id, r.api_status, r.usage_starts_at, r.usage_ends_at, "
                 "r.description, r.benefit, r.store_id, r.store_name, r.store_address, "
                 "r.membership_required, r.adult_only, r.stock_limit "
@@ -508,6 +509,9 @@ class Handler(BaseHTTPRequestHandler):
                     "title": row["title"],
                     "status": row["api_status"],
                     "created_at": format_rfc3339(row["created_at"]),
+                    "image_url": row["image_url"],
+                    "video_url": row["video_url"],
+                    "thumbnail_url": row["thumbnail_url"],
                     "description": row["description"],
                     "benefit": row["benefit"],
                     "store": {
@@ -591,7 +595,8 @@ class Handler(BaseHTTPRequestHandler):
                 params.extend([claimed_at, claimed_at, claim_id])
             params.append(limit + 1)
             sql = (
-                "SELECT cc.id AS consumer_coupon_id, cc.coupon_id, c.title, cc.status AS claim_status, "
+                "SELECT cc.id AS consumer_coupon_id, cc.coupon_id, c.title, "
+                "c.image_url, c.video_url, c.thumbnail_url, cc.status AS claim_status, "
                 "cc.claimed_at, r.coupon_id AS rules_coupon_id, r.usage_ends_at, "
                 "(SELECT MAX(rr.redeemed_at) FROM coupon_redemptions rr "
                 " WHERE rr.consumer_coupon_id=cc.id AND rr.status='redeemed') AS redemption_redeemed_at, "
@@ -617,6 +622,9 @@ class Handler(BaseHTTPRequestHandler):
                     "consumer_coupon_id": int(row["consumer_coupon_id"]),
                     "coupon_id": int(row["coupon_id"]),
                     "title": row["title"],
+                    "image_url": row["image_url"],
+                    "video_url": row["video_url"],
+                    "thumbnail_url": row["thumbnail_url"],
                     "status": row["consumer_status"],
                     "claimed_at": format_rfc3339(row["claimed_at"]),
                     "expires_at": format_rfc3339(expires_at),

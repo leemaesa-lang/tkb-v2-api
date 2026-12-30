@@ -773,10 +773,13 @@ def dispatch(handler, method, path, query, actor_ref, db_factory):
 
 def _feed(cur, limit):
     cur.execute(
-        "SELECT id,merchant_ref,title,body,linked_coupon_id,community_placement,linked_meeting_id,starts_at,ends_at,created_at FROM campaigns "
-        "WHERE status='published' AND deleted_at IS NULL "
-        "AND (starts_at IS NULL OR starts_at<=UTC_TIMESTAMP()) "
-        "AND (ends_at IS NULL OR ends_at>UTC_TIMESTAMP()) ORDER BY created_at DESC,id DESC LIMIT %s",
+        "SELECT p.id,p.merchant_ref,p.title,p.body,p.linked_coupon_id,p.community_placement,"
+        "p.linked_meeting_id,p.starts_at,p.ends_at,p.created_at,"
+        "c.image_url,c.video_url,c.thumbnail_url FROM campaigns p "
+        "LEFT JOIN coupons c ON c.id=p.linked_coupon_id "
+        "WHERE p.status='published' AND p.deleted_at IS NULL "
+        "AND (p.starts_at IS NULL OR p.starts_at<=UTC_TIMESTAMP()) "
+        "AND (p.ends_at IS NULL OR p.ends_at>UTC_TIMESTAMP()) ORDER BY p.created_at DESC,p.id DESC LIMIT %s",
         (limit,),
     )
     return 200, {"items": _item_list(cur.fetchall()), "next_cursor": None}
