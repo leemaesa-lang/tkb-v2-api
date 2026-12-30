@@ -687,7 +687,7 @@ def _dispatch_members_pin(handler,method,path,query,actor,db_factory):
     if path=="/api/merchant/members" and method=="GET":
         limit=_limit(query)
         def read(conn,cur):
-            cur.execute("SELECT a.id AS auth_id,a.login_id,a.merchant_ref,a.is_active,COALESCE(r.role,'staff') AS role FROM merchant_store_auth a LEFT JOIN merchant_member_roles r ON r.auth_id=a.id WHERE a.merchant_ref=%s ORDER BY a.id LIMIT %s",(ref,limit))
+            cur.execute("SELECT a.id AS auth_id,a.login_id,a.merchant_ref,a.is_active,r.role FROM merchant_store_auth a LEFT JOIN merchant_member_roles r ON r.auth_id=a.id WHERE a.merchant_ref=%s ORDER BY a.id LIMIT %s",(ref,limit))
             items=_dict_rows(cur)
             return 200,{"items":items,"members":items}
         return _transaction(handler,db_factory,read)
