@@ -21,12 +21,14 @@ import sys
 import tempfile
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 
 ROOT = Path(__file__).resolve().parents[1]
 MYSQL = shutil.which("mariadb")
 CONSUMER_SOURCE = Path(os.environ.get("EXT_E2E_CONSUMER_SOURCE", ROOT / "consumer/server.py"))
 MERCHANT_SOURCE = Path(os.environ.get("EXT_E2E_MERCHANT_SOURCE", ROOT / "merchant/server.py"))
 MIGRATION = ROOT / "migrations/20261230_extension_api.sql"
+COMMUNITY_MIGRATION = ROOT / "migrations/20261230_community_api.sql"
 STAGE = "preflight"
 
 
@@ -69,7 +71,7 @@ def reserve_ports():
 def http_json(port, method, path, payload=None, headers=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
     h = dict(headers or {})
-    body = None if payload is None else json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    body = None if payload is None else json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     if payload is not None:
         h["Content-Type"] = "application/json"
     try:
@@ -110,21 +112,16 @@ def main():
     global STAGE
     if os.geteuid() != 0:
         raise RuntimeError("run from Sandbox as root")
-    if not MYSQL or not CONSUMER_SOURCE.is_file() or not MERCHANT_SOURCE.is_file() or not MIGRATION.is_file():
+    if not MYSQL or not CONSUMER_SOURCE.is_file() or not MERCHANT_SOURCE.is_file() or not MIGRATION.is_file() or not COMMUNITY_MIGRATION.is_file():
         raise RuntimeError("required source or MariaDB client is unavailable")
-    if subprocess.run(["systemctl", "is-active", "--quiet", "mariadb"]).returncode != 0:
-        subprocess.run(["systemctl", "start", "mariadb"], check=True)
-        started_db_service = True
-    else:
-        started_db_service = False
-
-    root_sql("SELECT 1;\n")
+    started_db_service = False
     tag = secrets.token_hex(6)
     db_name, db_user, db_pass = "tkb_ext_e2e_" + tag, "tkbext_" + tag, secrets.token_hex(24)
     consumer_ref, merchant_ref = "qa_consumer_" + tag, "qa_merchant_" + tag
-    other_consumer, other_merchant = "qa_consumer2_" + tag, "qa_merchant2_" + tag
+    other_consumer, third_consumer, other_merchant = "qa_consumer2_" + tag, "qa_consumer3_" + tag, "qa_merchant2_" + tag
     consumer_logins = {"qa_login_" + tag: (consumer_ref, secrets.token_hex(16)),
-                       "qa_login2_" + tag: (other_consumer, secrets.token_hex(16))}
+                       "qa_login2_" + tag: (other_consumer, secrets.token_hex(16)),
+                       "qa_login3_" + tag: (third_consumer, secrets.token_hex(16))}
     merchant_logins = [("qa_merchant_login_" + tag, merchant_ref, secrets.token_hex(16), "1234"),
                        ("qa_merchant_login2_" + tag, other_merchant, secrets.token_hex(16), "5678")]
     jwt_secret, red_secret, internal_secret = secrets.token_hex(32), secrets.token_hex(32), secrets.token_hex(32)
@@ -132,6 +129,10 @@ def main():
     os.chmod(work, 0o700)
     db_created, db_conn, processes, passed = False, None, [], False
     try:
+        if subprocess.run(["systemctl", "is-active", "--quiet", "mariadb"]).returncode != 0:
+            subprocess.run(["systemctl", "start", "mariadb"], check=True)
+            started_db_service = True
+        root_sql("SELECT 1;\n")
         STAGE = "temporary schema creation"
         db_created = True
         base_ddl = f"""
@@ -160,6 +161,7 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
         root_sql(base_ddl)
         migration_sql = "USE `{}`;\n".format(db_name) + MIGRATION.read_text(encoding="utf-8")
         root_sql(migration_sql)
+        root_sql("USE `{}`;\n".format(db_name) + COMMUNITY_MIGRATION.read_text(encoding="utf-8"))
 
         STAGE = "synthetic fixture creation"
         import mysql.connector
@@ -193,6 +195,10 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
             if not ext_file.is_file():
                 raise RuntimeError("extensions.py not found beside service source")
             (service_dir / "extensions.py").write_text(ext_file.read_text(encoding="utf-8"), encoding="utf-8")
+        community_file = CONSUMER_SOURCE.parent / "community.py"
+        if not community_file.is_file():
+            raise RuntimeError("community.py not found beside consumer source")
+        (consumer_service_dir / "community.py").write_text(community_file.read_text(encoding="utf-8"), encoding="utf-8")
         for f in work.rglob("*"):
             if f.is_file(): os.chmod(f,0o600)
             elif f.is_dir(): os.chmod(f,0o700)
@@ -262,6 +268,109 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
         expect(hidden_campaign==404,"deleted campaign hidden")
         other,ob=http_json(merchant_port,"GET",f"/api/merchant/campaigns/{camp_id}",headers=mh[other_merchant])
         expect(other==404,"campaign tenant isolation")
+
+        STAGE = "community meetings, capacity, event attendance, and campaign placements"
+        unauth_status, unauth_body = http_json(consumer_port,"GET","/api/consumer/community/meetings")
+        expect(unauth_status==401,"community API requires consumer authentication")
+        create_meeting={"title":"QA community meeting","topic":"취미","region_label":"산본동","description":"isolated community e2e","max_members":2,"partner_merchant_ref":merchant_ref}
+        meeting_key=str(uuid.uuid4())
+        ms,mb=post_json(consumer_port,"/api/consumer/community/meetings",create_meeting,dict(ch[consumer_ref],**{"Idempotency-Key":meeting_key}))
+        meeting=mb.get("meeting",{}); meeting_id=meeting.get("id")
+        expect(ms==201 and meeting.get("is_owner") and meeting.get("member_count")==1,"community meeting create and host membership [HTTP {} {}]".format(ms,err_code(mb)))
+        ms2,mb2=post_json(consumer_port,"/api/consumer/community/meetings",create_meeting,dict(ch[consumer_ref],**{"Idempotency-Key":meeting_key}))
+        expect(ms2==201 and mb2.get("meeting",{}).get("id")==meeting_id,"community meeting creation idempotent replay")
+        join_key=str(uuid.uuid4())
+        j1,jb1=post_json(consumer_port,f"/api/consumer/community/meetings/{meeting_id}/members",{},dict(ch[other_consumer],**{"Idempotency-Key":join_key}))
+        j1r,jb1r=post_json(consumer_port,f"/api/consumer/community/meetings/{meeting_id}/members",{},dict(ch[other_consumer],**{"Idempotency-Key":join_key}))
+        expect(j1==201 and j1r==201 and jb1r.get("meeting",{}).get("member_count")==2,"meeting join and idempotent replay")
+        duplicate_join,duplicate_body=post_json(consumer_port,f"/api/consumer/community/meetings/{meeting_id}/members",{},idem(ch[other_consumer]))
+        expect(duplicate_join==409 and err_code(duplicate_body)=="ALREADY_MEMBER","duplicate meeting join blocked [HTTP {} {}]".format(duplicate_join,err_code(duplicate_body)))
+        third_join,third_body=post_json(consumer_port,f"/api/consumer/community/meetings/{meeting_id}/members",{},idem(ch[third_consumer]))
+        expect(third_join==409 and err_code(third_body)=="RECRUITMENT_CLOSED","full meeting closes recruitment")
+        cancel_member,cancel_member_body=http_json(consumer_port,"DELETE",f"/api/consumer/community/meetings/{meeting_id}/members/me",headers=ch[other_consumer])
+        reopen,reopen_body=http_json(consumer_port,"PATCH",f"/api/consumer/community/meetings/{meeting_id}/recruitment",{"status":"open","expected_version":2},idem(ch[consumer_ref]))
+        rejoin,rejoin_body=post_json(consumer_port,f"/api/consumer/community/meetings/{meeting_id}/members",{},idem(ch[third_consumer]))
+        expect(cancel_member==200 and reopen==200 and rejoin==201 and rejoin_body.get("meeting",{}).get("recruitment_status")=="closed","member cancellation permits owner reopening until full capacity")
+        ml,mlb=http_json(consumer_port,"GET","/api/consumer/community/meetings?region=%EC%82%B0%EB%B3%B8%EB%8F%99&status=all",headers=ch[consumer_ref])
+        expect(ml==200 and any(x.get("id")==meeting_id for x in mlb.get("items",[])),"community meeting list filters")
+        md,mdb=http_json(consumer_port,"GET",f"/api/consumer/community/meetings/{meeting_id}",headers=ch[consumer_ref])
+        expect(md==200 and mdb.get("meeting",{}).get("member_count")==2,"community meeting detail and member projection")
+
+        # A second meeting provides a 4-person roster for event-capacity checks.
+        room_meeting_payload={"title":"QA event meeting","topic":"산책","region_label":"산본동","description":"future event e2e","max_members":4}
+        ems,emb=post_json(consumer_port,"/api/consumer/community/meetings",room_meeting_payload,idem(ch[consumer_ref]))
+        event_meeting_id=emb.get("meeting",{}).get("id")
+        ej1,ejb1=post_json(consumer_port,f"/api/consumer/community/meetings/{event_meeting_id}/members",{},idem(ch[other_consumer]))
+        ej2,ejb2=post_json(consumer_port,f"/api/consumer/community/meetings/{event_meeting_id}/members",{},idem(ch[third_consumer]))
+        event_at=(datetime.now(timezone.utc)+timedelta(days=1)).isoformat(timespec="seconds").replace("+00:00","Z")
+        event_payload={"title":"QA future event","starts_at":event_at,"place":"Sanbon","capacity":1}
+        es,eb=post_json(consumer_port,f"/api/consumer/community/meetings/{event_meeting_id}/events",event_payload,idem(ch[consumer_ref]))
+        event=eb.get("event",{}); event_id=event.get("id")
+        expect(ems==201 and ej1==201 and ej2==201 and es==201 and event_id,"meeting event creation by active member")
+        my_events,my_events_body=http_json(consumer_port,"GET","/api/consumer/community/me/events",headers=ch[other_consumer])
+        expect(my_events==200 and any(x.get("id")==event_id for x in my_events_body.get("items",[])),"consumer upcoming meeting events")
+        attend_status,attend_body=post_json(consumer_port,f"/api/consumer/community/events/{event_id}/attendees/me",{},idem(ch[other_consumer]))
+        full_status,full_body=post_json(consumer_port,f"/api/consumer/community/events/{event_id}/attendees/me",{},idem(ch[third_consumer]))
+        expect(attend_status==201 and full_status==409 and err_code(full_body)=="EVENT_FULL","event attendance capacity enforced [HTTP {} {}, {} {}]".format(attend_status,err_code(attend_body),full_status,err_code(full_body)))
+        event_detail_status,event_detail_body=http_json(consumer_port,"GET",f"/api/consumer/community/meetings/{event_meeting_id}",headers=ch[other_consumer])
+        expect(event_detail_status==200 and event_detail_body["meeting"]["events"][0]["attendee_count"]==1,"meeting detail projects attendance")
+        cancel_attend,http_cancel_attend=http_json(consumer_port,"DELETE",f"/api/consumer/community/events/{event_id}/attendees/me",headers=ch[other_consumer])
+        expect(cancel_attend==200 and http_cancel_attend.get("attendance",{}).get("status")=="cancelled","event attendance cancellation")
+
+        meeting_room_status,meeting_room_body=post_json(consumer_port,f"/api/consumer/community/meetings/{event_meeting_id}/chat-room",{},idem(ch[other_consumer]))
+        meeting_room_id=meeting_room_body.get("room",{}).get("id")
+        group_send,group_msg=post_json(consumer_port,f"/api/consumer/community/chat/rooms/{meeting_room_id}/messages",{"body":"meeting room message"},idem(ch[other_consumer]))
+        group_reply,group_reply_body=post_json(consumer_port,f"/api/consumer/community/chat/rooms/{meeting_room_id}/messages",{"body":"meeting host reply"},idem(ch[consumer_ref]))
+        group_read,group_read_body=post_json(consumer_port,f"/api/consumer/community/chat/rooms/{meeting_room_id}/read-state",{"through_message_id":group_reply_body.get("message",{}).get("id")},ch[other_consumer])
+        group_history,group_history_body=http_json(consumer_port,"GET",f"/api/consumer/community/chat/rooms/{meeting_room_id}/messages",headers=ch[other_consumer])
+        expect(meeting_room_status in (200,201) and group_send==201 and group_reply==201 and group_read==200 and len(group_history_body.get("items",[]))==2,"meeting group chat, messages, and read state")
+        room_member_status,room_member_body=http_json(consumer_port,"GET",f"/api/consumer/community/chat/rooms/{meeting_room_id}",headers=ch[other_consumer])
+        room_host_status,room_host_body=http_json(consumer_port,"GET",f"/api/consumer/community/chat/rooms/{meeting_room_id}",headers=ch[consumer_ref])
+        member_close,member_close_body=http_json(consumer_port,"POST",f"/api/consumer/community/chat/rooms/{meeting_room_id}/close",{},ch[other_consumer])
+        host_close,host_close_body=http_json(consumer_port,"POST",f"/api/consumer/community/chat/rooms/{meeting_room_id}/close",{},ch[consumer_ref])
+        expect(room_member_status==200 and room_member_body.get("room",{}).get("can_close") is False and room_host_status==200 and room_host_body.get("room",{}).get("can_close") is True and member_close==403 and host_close==200 and host_close_body.get("status")=="closed","meeting chat close is owner-only")
+
+        market_payload={"title":"QA market item","category":"기타","description":"synthetic listing","price":4500,"region_label":"산본동"}
+        market_status,market_body=post_json(consumer_port,"/api/consumer/market-items",market_payload,idem(ch[consumer_ref]))
+        item=market_body.get("item",{}); item_id=item.get("id")
+        market_list_status,market_list_body=http_json(consumer_port,"GET","/api/consumer/market-items?status=available&region=%EC%82%B0%EB%B3%B8%EB%8F%99",headers=ch[consumer_ref])
+        market_detail_status,market_detail_body=http_json(consumer_port,"GET",f"/api/consumer/market-items/{item_id}",headers=ch[other_consumer])
+        expect(market_status==201 and market_list_status==200 and any(x.get("id")==item_id for x in market_list_body.get("items",[])) and market_detail_status==200,"market create, list, and detail")
+        market_room_status,market_room_body=post_json(consumer_port,f"/api/consumer/market-items/{item_id}/chat-room",{},idem(ch[other_consumer]))
+        market_room_id=market_room_body.get("room",{}).get("id")
+        market_message_key=str(uuid.uuid4())
+        market_message_headers=dict(ch[other_consumer],**{"Idempotency-Key":market_message_key})
+        market_send,market_msg=post_json(consumer_port,f"/api/consumer/community/chat/rooms/{market_room_id}/messages",{"body":"market buyer message"},market_message_headers)
+        market_replay,market_replay_body=post_json(consumer_port,f"/api/consumer/community/chat/rooms/{market_room_id}/messages",{"body":"market buyer message"},market_message_headers)
+        market_reply,market_reply_body=post_json(consumer_port,f"/api/consumer/community/chat/rooms/{market_room_id}/messages",{"body":"market seller reply"},idem(ch[consumer_ref]))
+        market_read,market_read_body=post_json(consumer_port,f"/api/consumer/community/chat/rooms/{market_room_id}/read-state",{"through_message_id":market_reply_body.get("message",{}).get("id")},ch[other_consumer])
+        market_history,market_history_body=http_json(consumer_port,"GET",f"/api/consumer/community/chat/rooms/{market_room_id}/messages",headers=ch[consumer_ref])
+        expect(market_room_status in (200,201) and market_send==201 and market_replay in (200,201) and market_replay_body.get("message",{}).get("id")==market_msg.get("message",{}).get("id") and market_reply==201 and market_read==200 and len(market_history_body.get("items",[]))==2,"market chat, idempotent message replay, bidirectional delivery, and read state")
+        status_reserved,reserved_body=http_json(consumer_port,"PATCH",f"/api/consumer/market-items/{item_id}/status",{"status":"reserved","expected_version":1},idem(ch[consumer_ref]))
+        status_available,available_body=http_json(consumer_port,"PATCH",f"/api/consumer/market-items/{item_id}/status",{"status":"available","expected_version":2},idem(ch[consumer_ref]))
+        status_sold,sold_body=http_json(consumer_port,"PATCH",f"/api/consumer/market-items/{item_id}/status",{"status":"sold","expected_version":3},idem(ch[consumer_ref]))
+        closed_rooms,closed_rooms_body=http_json(consumer_port,"GET","/api/consumer/community/chat/rooms?type=market&status=closed",headers=ch[other_consumer])
+        expect(status_reserved==200 and status_available==200 and status_sold==200 and sold_body.get("item",{}).get("status")=="sold" and any(x.get("id")==market_room_id for x in closed_rooms_body.get("items",[])),"market status transitions close linked chat room")
+
+        detail_campaign_payload={"title":"QA linked meeting campaign","body":"synthetic placement","community_placement":"meeting_detail","linked_meeting_id":meeting_id,"linked_coupon_id":None}
+        lcs,lcb=post_json(merchant_port,"/api/merchant/campaigns",detail_campaign_payload,idem(mh[merchant_ref]))
+        linked_campaign=lcb.get("campaign",{}); linked_campaign_id=linked_campaign.get("id")
+        expect(lcs==201 and linked_campaign.get("linked_coupon_id") is None and linked_campaign.get("community_placement")=="meeting_detail","campaign stores separate meeting placement and coupon link")
+        forged_link,forged_link_body=post_json(merchant_port,"/api/merchant/campaigns",{"title":"forged placement","body":"test","community_placement":"meeting_detail","linked_meeting_id":meeting_id},idem(mh[other_merchant]))
+        expect(forged_link==403 and err_code(forged_link_body)=="COMMUNITY_PLACEMENT_DENIED","campaign placement validates partner merchant ownership")
+        linked_pub,linked_pub_body=post_json(merchant_port,f"/api/merchant/campaigns/{linked_campaign_id}/publish",{},idem(mh[merchant_ref]))
+        detail_after_publish,detail_after_publish_body=http_json(consumer_port,"GET",f"/api/consumer/community/meetings/{meeting_id}",headers=ch[consumer_ref])
+        feed_after_publish,feed_after_publish_body=http_json(consumer_port,"GET","/api/consumer/feed",headers=ch[consumer_ref])
+        expect(linked_pub==200 and any(x.get("id")==linked_campaign_id for x in detail_after_publish_body.get("meeting",{}).get("campaigns",[])),"published linked campaign appears in meeting detail")
+        expect(any(x.get("id")==linked_campaign_id and x.get("community_placement")=="meeting_detail" and x.get("linked_meeting_id")==meeting_id for x in feed_after_publish_body.get("items",[])),"meeting-linked campaign appears in general consumer feed")
+        feed_campaign_payload={"title":"QA meeting feed campaign","body":"feed placement","community_placement":"meeting_feed"}
+        fcs,fcb=post_json(merchant_port,"/api/merchant/campaigns",feed_campaign_payload,idem(mh[merchant_ref]))
+        feed_campaign_id=fcb.get("campaign",{}).get("id")
+        fpub,fpubb=post_json(merchant_port,f"/api/merchant/campaigns/{feed_campaign_id}/publish",{},idem(mh[merchant_ref]))
+        meeting_list_after_campaign,http_meeting_list_after_campaign=http_json(consumer_port,"GET","/api/consumer/community/meetings",headers=ch[consumer_ref])
+        meeting_feed_detail,meeting_feed_detail_body=http_json(consumer_port,"GET",f"/api/consumer/community/meetings/{meeting_id}",headers=ch[consumer_ref])
+        expect(fcs==201 and fpub==200 and any(x.get("id")==feed_campaign_id for x in http_meeting_list_after_campaign.get("campaigns",[])),"published meeting-feed campaign appears on community listing")
+        expect(meeting_feed_detail==200 and any(x.get("id")==feed_campaign_id for x in meeting_feed_detail_body.get("meeting",{}).get("campaigns",[])),"meeting-feed campaign appears in meeting detail")
 
         STAGE = "store profile and member PIN"
         profile={"store_name":"QA store","address":"Sandbox only","phone":"0000000000","latitude":37.4,"longitude":127.1}
@@ -438,17 +547,22 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
             except Exception:
                 try: proc.kill(); proc.wait(timeout=5)
                 except Exception: pass
-        cleanup_ok=True
+        cleanup_ok=all(proc.poll() is not None for proc in processes)
         if db_created:
             result=root_sql(f"DROP DATABASE IF EXISTS `{db_name}`;\nDROP USER IF EXISTS '{db_user}'@'127.0.0.1';\n",check=False)
-            cleanup_ok=result.returncode==0
+            verify=root_sql("SELECT COUNT(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME='{}';\nSELECT COUNT(*) FROM mysql.user WHERE User='{}' AND Host='127.0.0.1';\n".format(db_name,db_user),check=False) if result.returncode==0 else result
+            cleanup_ok=cleanup_ok and result.returncode==0 and verify.returncode==0 and verify.stdout.splitlines()==["0","0"]
         shutil.rmtree(work,ignore_errors=True)
-        if cleanup_ok and db_created:
-            print("temporary database/user/processes/files removed",flush=True)
-        elif db_created:
-            print("CLEANUP REQUIRED: temporary schema/user removal failed",flush=True)
+        cleanup_ok=cleanup_ok and not work.exists()
         if started_db_service:
-            subprocess.run(["systemctl","stop","mariadb"],check=False)
+            stop=subprocess.run(["systemctl","stop","mariadb"],check=False)
+            inactive=subprocess.run(["systemctl","is-active","--quiet","mariadb"],check=False).returncode!=0
+            cleanup_ok=cleanup_ok and stop.returncode==0 and inactive
+        if cleanup_ok:
+            print("temporary database/user/processes/files removed",flush=True)
+        else:
+            print("CLEANUP REQUIRED: isolated resource cleanup verification failed",flush=True)
+            raise RuntimeError("isolated cleanup verification failed")
     if not passed:
         raise RuntimeError("isolated E2E did not complete")
     print("PASS: only synthetic data; no production DB, services, dashboard, Nginx, CORS, Publish, or Auto Top-Up touched",flush=True)
@@ -458,5 +572,6 @@ if __name__ == "__main__":
     try:
         main()
     except Exception as exc:
-        print("FAIL at phase: " + STAGE + " (" + type(exc).__name__ + ")",flush=True)
+        detail = ": " + str(exc) if isinstance(exc, AssertionError) else ""
+        print("FAIL at phase: " + STAGE + " (" + type(exc).__name__ + ")" + detail,flush=True)
         sys.exit(1)

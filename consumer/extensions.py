@@ -697,6 +697,10 @@ def _route(method, path):
 
 def dispatch(handler, method, path, query, actor_ref, db_factory):
     """Handle one extension API request; return False for unowned routes."""
+    # Community APIs live in a separate additive module; preserve all existing routes.
+    import community
+    if community.dispatch(handler, method, path, query, actor_ref, db_factory):
+        return True
     route = _route(str(method).upper(), path)
     if route is None:
         return False
@@ -769,7 +773,7 @@ def dispatch(handler, method, path, query, actor_ref, db_factory):
 
 def _feed(cur, limit):
     cur.execute(
-        "SELECT id,merchant_ref,title,body,linked_coupon_id,starts_at,ends_at,created_at FROM campaigns "
+        "SELECT id,merchant_ref,title,body,linked_coupon_id,community_placement,linked_meeting_id,starts_at,ends_at,created_at FROM campaigns "
         "WHERE status='published' AND deleted_at IS NULL "
         "AND (starts_at IS NULL OR starts_at<=UTC_TIMESTAMP()) "
         "AND (ends_at IS NULL OR ends_at>UTC_TIMESTAMP()) ORDER BY created_at DESC,id DESC LIMIT %s",

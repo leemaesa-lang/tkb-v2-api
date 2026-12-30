@@ -238,7 +238,9 @@ def _dict_rows(cur):
 
 def _campaign_obj(row):
     return {"id": row["id"], "title": row["title"], "body": row["body"],
-            "linked_coupon_id": row["linked_coupon_id"], "status": row["status"],
+            "linked_coupon_id": row["linked_coupon_id"],
+            "community_placement": row["community_placement"],
+            "linked_meeting_id": row["linked_meeting_id"], "status": row["status"],
             "starts_at": _json_safe(row["starts_at"]), "ends_at": _json_safe(row["ends_at"]),
             "version": row["version"], "created_at": _json_safe(row["created_at"]),
             "updated_at": _json_safe(row["updated_at"])}
@@ -246,11 +248,27 @@ def _campaign_obj(row):
 
 def _campaign_get(cur, campaign_id, ref, lock=False):
     cur.execute(
-        "SELECT id,title,body,linked_coupon_id,status,starts_at,ends_at,version,created_at,updated_at "
+        "SELECT id,title,body,linked_coupon_id,community_placement,linked_meeting_id,status,starts_at,ends_at,version,created_at,updated_at "
         "FROM campaigns WHERE id=%s AND merchant_ref=%s AND deleted_at IS NULL" + (" FOR UPDATE" if lock else ""),
         (campaign_id, ref),
     )
     return cur.fetchone()
+
+
+def _validate_community_placement(cur, merchant_ref, placement, meeting_id):
+    if placement not in ("none", "meeting_feed", "meeting_detail"):
+        _fail(400, "INVALID_REQUEST", "community_placement is invalid.")
+    if placement == "meeting_detail":
+        if isinstance(meeting_id, bool) or not isinstance(meeting_id, int) or meeting_id < 1:
+            _fail(400, "INVALID_REQUEST", "linked_meeting_id is required for meeting_detail placement.")
+        cur.execute("SELECT partner_merchant_ref FROM community_meetings WHERE id=%s", (meeting_id,))
+        meeting = cur.fetchone()
+        if not meeting:
+            _fail(404, "NOT_FOUND", "Community meeting was not found.")
+        if meeting["partner_merchant_ref"] != merchant_ref:
+            _fail(403, "COMMUNITY_PLACEMENT_DENIED", "The meeting has not authorized this merchant.")
+    elif meeting_id is not None:
+        _fail(400, "INVALID_REQUEST", "linked_meeting_id is allowed only for meeting_detail placement.")
 
 
 def _campaign_audit(cur, campaign_id, ref, actor_ref, action, version):
@@ -279,7 +297,7 @@ def _dispatch_campaigns(handler, method, path, query, actor, db_factory):
             _fail(400, "INVALID_REQUEST", "status is invalid.")
         limit = _limit(query)
         def read(conn, cur):
-            sql = ("SELECT id,title,body,linked_coupon_id,status,starts_at,ends_at,version,created_at,updated_at "
+            sql = ("SELECT id,title,body,linked_coupon_id,community_placement,linked_meeting_id,status,starts_at,ends_at,version,created_at,updated_at "
                    "FROM campaigns WHERE merchant_ref=%s AND deleted_at IS NULL")
             params = [ref]
             if status_filter:
@@ -304,12 +322,17 @@ def _dispatch_campaigns(handler, method, path, query, actor, db_factory):
         linked = body.get("linked_coupon_id")
         if linked is not None and (isinstance(linked, bool) or not isinstance(linked, int) or linked < 1):
             _fail(400, "INVALID_REQUEST", "linked_coupon_id must be a positive integer or null.")
+        placement = body.get("community_placement", "none")
+        meeting_id = body.get("linked_meeting_id")
+        if meeting_id is not None and (isinstance(meeting_id, bool) or not isinstance(meeting_id, int) or meeting_id < 1):
+            _fail(400, "INVALID_REQUEST", "linked_meeting_id must be a positive integer or null.")
         starts = _parse_datetime(body.get("starts_at"), "starts_at")
         ends = _parse_datetime(body.get("ends_at"), "ends_at")
-        key = _uuid_header(handler); req = {"title": title, "body": content, "linked_coupon_id": linked, "starts_at": body.get("starts_at"), "ends_at": body.get("ends_at")}
+        key = _uuid_header(handler); req = {"title": title, "body": content, "linked_coupon_id": linked, "community_placement": placement, "linked_meeting_id": meeting_id, "starts_at": body.get("starts_at"), "ends_at": body.get("ends_at")}
         def write(conn, cur):
             def create():
-                cur.execute("INSERT INTO campaigns (merchant_ref,title,body,linked_coupon_id,status,starts_at,ends_at,version,created_at,updated_at) VALUES (%s,%s,%s,%s,'draft',%s,%s,1,UTC_TIMESTAMP(),UTC_TIMESTAMP())", (ref,title,content,linked,starts,ends))
+                _validate_community_placement(cur, ref, placement, meeting_id)
+                cur.execute("INSERT INTO campaigns (merchant_ref,title,body,linked_coupon_id,community_placement,linked_meeting_id,status,starts_at,ends_at,version,created_at,updated_at) VALUES (%s,%s,%s,%s,%s,%s,'draft',%s,%s,1,UTC_TIMESTAMP(),UTC_TIMESTAMP())", (ref,title,content,linked,placement,meeting_id,starts,ends))
                 new_id = cur.lastrowid
                 _campaign_audit(cur,new_id,ref,str(actor.get("auth_id", ref)),"created",1)
                 row = _campaign_get(cur,new_id,ref)
@@ -318,7 +341,7 @@ def _dispatch_campaigns(handler, method, path, query, actor, db_factory):
         return _transaction(handler,db_factory,write)
     if method == "PATCH" and cid is not None and action is None:
         body = _object(handler); _merchant(handler, actor, body)
-        allowed = {"title","body","linked_coupon_id","starts_at","ends_at","expected_version"}
+        allowed = {"title","body","linked_coupon_id","community_placement","linked_meeting_id","starts_at","ends_at","expected_version"}
         if set(body) - allowed or "expected_version" not in body or not isinstance(body["expected_version"],int) or isinstance(body["expected_version"],bool) or body["expected_version"] < 1:
             _fail(400,"INVALID_REQUEST","Editable fields and expected_version are required.")
         if not (set(body) & (allowed - {"expected_version"})):
@@ -330,6 +353,14 @@ def _dispatch_campaigns(handler, method, path, query, actor, db_factory):
             linked=body["linked_coupon_id"]
             if linked is not None and (isinstance(linked,bool) or not isinstance(linked,int) or linked<1): _fail(400,"INVALID_REQUEST","linked_coupon_id must be a positive integer or null.")
             values["linked_coupon_id"]=linked
+        if "community_placement" in body:
+            if body["community_placement"] not in ("none", "meeting_feed", "meeting_detail"):
+                _fail(400,"INVALID_REQUEST","community_placement is invalid.")
+            values["community_placement"] = body["community_placement"]
+        if "linked_meeting_id" in body:
+            meeting_id=body["linked_meeting_id"]
+            if meeting_id is not None and (isinstance(meeting_id,bool) or not isinstance(meeting_id,int) or meeting_id<1): _fail(400,"INVALID_REQUEST","linked_meeting_id must be a positive integer or null.")
+            values["linked_meeting_id"] = meeting_id
         for k in ("starts_at","ends_at"):
             if k in body: values[k]=_parse_datetime(body[k],k)
         key=_uuid_header(handler); req={k:body[k] for k in sorted(body)}
@@ -339,6 +370,9 @@ def _dispatch_campaigns(handler, method, path, query, actor, db_factory):
                 if not row: _fail(404,"NOT_FOUND","Campaign was not found.")
                 if row["status"]!="draft": _fail(409,"INVALID_STATUS","Only draft campaigns can be edited.")
                 if row["version"]!=body["expected_version"]: _fail(409,"VERSION_CONFLICT","Campaign version does not match.")
+                candidate_placement=values.get("community_placement",row["community_placement"])
+                candidate_meeting=values.get("linked_meeting_id",row["linked_meeting_id"])
+                _validate_community_placement(cur,ref,candidate_placement,candidate_meeting)
                 sets=[]; params=[]
                 for k,v in values.items(): sets.append(k+"=%s"); params.append(v)
                 sets += ["version=version+1","updated_at=UTC_TIMESTAMP()"]
@@ -375,7 +409,8 @@ def _dispatch_campaigns(handler, method, path, query, actor, db_factory):
                 if not row: _fail(404,"NOT_FOUND","Campaign was not found.")
                 actor_ref=str(actor.get("auth_id",ref))
                 if action=="copy":
-                    cur.execute("INSERT INTO campaigns (merchant_ref,title,body,linked_coupon_id,status,starts_at,ends_at,version,created_at,updated_at) VALUES (%s,%s,%s,%s,'draft',%s,%s,1,UTC_TIMESTAMP(),UTC_TIMESTAMP())",(ref,overrides.get("title",row["title"]),overrides.get("body",row["body"]),row["linked_coupon_id"],row["starts_at"],row["ends_at"]))
+                    _validate_community_placement(cur,ref,row["community_placement"],row["linked_meeting_id"])
+                    cur.execute("INSERT INTO campaigns (merchant_ref,title,body,linked_coupon_id,community_placement,linked_meeting_id,status,starts_at,ends_at,version,created_at,updated_at) VALUES (%s,%s,%s,%s,%s,%s,'draft',%s,%s,1,UTC_TIMESTAMP(),UTC_TIMESTAMP())",(ref,overrides.get("title",row["title"]),overrides.get("body",row["body"]),row["linked_coupon_id"],row["community_placement"],row["linked_meeting_id"],row["starts_at"],row["ends_at"]))
                     new_id=cur.lastrowid; _campaign_audit(cur,new_id,ref,actor_ref,"copied",1)
                     return 201,{"campaign":_campaign_obj(_campaign_get(cur,new_id,ref))}
                 expected="draft" if action=="publish" else "published"; new_status="published" if action=="publish" else "ended"
