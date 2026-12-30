@@ -19,6 +19,7 @@ import hmac
 import json
 import os
 import re
+import sys
 import time
 import uuid
 from datetime import timedelta
@@ -26,6 +27,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 
 import mysql.connector
+
+SERVICE_DIR = os.path.dirname(os.path.abspath(__file__))
+if SERVICE_DIR not in sys.path:
+    sys.path.insert(0, SERVICE_DIR)
+import extensions
 
 ENV_PATH = "/opt/tkb-v2/merchant/.env"
 DB_KEYS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_PASS", "DB_NAME", "APP_PORT"}
@@ -268,11 +274,20 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(403, "STORE_ACCESS_DENIED", "Store access denied.")
 
     def do_GET(self):
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
         if path == "/health":
             return self.send_json(200, {"ok": True})
         if path != "/api/coupons":
-            return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
+            try:
+                actor = self.require_actor()
+                if extensions.dispatch(self, "GET", path, parsed.query, actor, db_connect):
+                    return
+                return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
+            except ApiError as exc:
+                return self.send_error_obj(exc.status, exc.code, exc.message, nested=False)
+            except Exception:
+                return self.send_error_obj(500, "INTERNAL_ERROR", "Request failed.")
         try:
             actor = self.require_actor()
             conn = db_connect()
@@ -295,7 +310,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error_obj(500, "DATABASE_ERROR", "Database operation failed.", nested=False)
 
     def do_POST(self):
-        path = urlparse(self.path).path
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/api/internal/v1/wallets/"):
+            try:
+                if extensions.dispatch(self, "POST", path, parsed.query, None, db_connect):
+                    return
+                return self.send_error_obj(404, "NOT_FOUND", "Not found.")
+            except Exception:
+                return self.send_error_obj(500, "INTERNAL_ERROR", "Request failed.")
         if path in ("/api/merchant/auth/login", "/api/v1/business/auth/login"):
             return self.handle_login()
 
@@ -320,6 +343,8 @@ class Handler(BaseHTTPRequestHandler):
 
         try:
             actor = self.require_actor()
+            if extensions.dispatch(self, "POST", path, parsed.query, actor, db_connect):
+                return
             body = self.read_json(required=False)
             self.check_body_store(body, actor)
         except ApiError as exc:
@@ -732,13 +757,25 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
 
     def do_PUT(self):
-        return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
+        return self.dispatch_extension_method("PUT")
 
     def do_DELETE(self):
-        return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
+        return self.dispatch_extension_method("DELETE")
 
     def do_PATCH(self):
-        return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
+        return self.dispatch_extension_method("PATCH")
+
+    def dispatch_extension_method(self, method):
+        parsed = urlparse(self.path)
+        try:
+            actor = self.require_actor()
+            if extensions.dispatch(self, method, parsed.path, parsed.query, actor, db_connect):
+                return
+            return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
+        except ApiError as exc:
+            return self.send_error_obj(exc.status, exc.code, exc.message, nested=False)
+        except Exception:
+            return self.send_error_obj(500, "INTERNAL_ERROR", "Request failed.")
 
 
 if __name__ == "__main__":

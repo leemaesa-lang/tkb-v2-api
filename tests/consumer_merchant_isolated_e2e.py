@@ -328,9 +328,19 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
 
         CURRENT_STAGE = "temporary API setup"
         consumer_port, merchant_port = reserve_ports()
-        consumer_copy = work / "consumer_server.py"
-        merchant_copy = work / "merchant_server.py"
+        consumer_dir = work / "consumer_service"
+        merchant_dir = work / "merchant_service"
+        consumer_dir.mkdir(mode=0o700)
+        merchant_dir.mkdir(mode=0o700)
+        consumer_copy = consumer_dir / "server.py"
+        merchant_copy = merchant_dir / "server.py"
         consumer_copy.write_text(consumer_text.replace("PORT = 5101", f"PORT = {consumer_port}", 1), encoding="utf-8")
+        consumer_extensions = CONSUMER_SOURCE.with_name("extensions.py")
+        merchant_extensions = MERCHANT_SOURCE.with_name("extensions.py")
+        if not consumer_extensions.is_file() or not merchant_extensions.is_file():
+            raise RuntimeError("service extension module not found")
+        (consumer_dir / "extensions.py").write_text(consumer_extensions.read_text(encoding="utf-8"), encoding="utf-8")
+        (merchant_dir / "extensions.py").write_text(merchant_extensions.read_text(encoding="utf-8"), encoding="utf-8")
         merchant_env_path = work / "merchant.env"
         merchant_env_path.write_text(
             "DB_HOST=127.0.0.1\n"
@@ -370,8 +380,8 @@ CREATE TABLE `{db_name}`.merchant_store_auth (
             "REDEMPTION_CODE_SECRET": redemption_secret,
         }
         python = sys.executable
-        consumer_proc = start_service(python, consumer_copy, consumer_env, work, processes)
-        merchant_proc = start_service(python, merchant_copy, merchant_env, work, processes)
+        consumer_proc = start_service(python, consumer_copy, consumer_env, consumer_dir, processes)
+        merchant_proc = start_service(python, merchant_copy, merchant_env, merchant_dir, processes)
         wait_health(consumer_proc, consumer_port)
         wait_health(merchant_proc, merchant_port)
 

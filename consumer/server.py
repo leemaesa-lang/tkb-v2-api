@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,11 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 import mysql.connector
+
+SERVICE_DIR = os.path.dirname(os.path.abspath(__file__))
+if SERVICE_DIR not in sys.path:
+    sys.path.insert(0, SERVICE_DIR)
+import extensions
 
 HOST = "127.0.0.1"
 PORT = 5101
@@ -428,6 +434,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True})
         try:
             actor_ref = self.current_actor()
+            if extensions.dispatch(self, "GET", path, parsed.query, actor_ref, db):
+                return
             if path in ("/api/v1/coupons", "/api/consumer/coupons"):
                 return self.get_coupon_list()
             if path == "/api/consumer/me/coupons":
@@ -642,6 +650,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/consumer/"):
             try:
                 actor_ref = self.current_actor()
+                if extensions.dispatch(self, "POST", path, parsed.query, actor_ref, db):
+                    return
                 claim_match = re.fullmatch(r"/api/consumer/coupons/([^/]+)/claims", path)
                 intent_match = re.fullmatch(r"/api/consumer/me/coupons/([0-9]+)/redemption-intents", path)
                 if claim_match:
@@ -863,6 +873,30 @@ class Handler(BaseHTTPRequestHandler):
             raise
         finally:
             conn.close()
+
+    def do_PATCH(self):
+        parsed = urlsplit(self.path)
+        try:
+            actor_ref = self.current_actor()
+            if extensions.dispatch(self, "PATCH", parsed.path, parsed.query, actor_ref, db):
+                return
+            return self.send_v1_error(404, "INVALID_REQUEST")
+        except ApiError as exc:
+            return self.send_v1_error(exc.status, exc.code)
+        except Exception:
+            return self.send_v1_error(500, "INTERNAL_ERROR")
+
+    def do_DELETE(self):
+        parsed = urlsplit(self.path)
+        try:
+            actor_ref = self.current_actor()
+            if extensions.dispatch(self, "DELETE", parsed.path, parsed.query, actor_ref, db):
+                return
+            return self.send_v1_error(404, "INVALID_REQUEST")
+        except ApiError as exc:
+            return self.send_v1_error(exc.status, exc.code)
+        except Exception:
+            return self.send_v1_error(500, "INTERNAL_ERROR")
 
 
 def main():
