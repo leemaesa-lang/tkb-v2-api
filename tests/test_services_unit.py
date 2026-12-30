@@ -75,11 +75,27 @@ def _jwt(claims, secret=TEST_SECRET):
     return header + "." + payload + "." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
 
 
+def _password_hash(password, salt=b"isolated-test-salt"):
+    iterations = 210000
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+    return "pbkdf2_sha256${}${}${}".format(
+        iterations,
+        base64.b64encode(salt).decode("ascii"),
+        base64.b64encode(digest).decode("ascii"),
+    )
+
+
+def _decode_jwt_segment(segment):
+    padded = segment + "=" * (-len(segment) % 4)
+    return json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+
+
 def _handler(handler_class, path, headers=None, body=b""):
     """Create a request handler instance without a socket or HTTP server."""
     handler = handler_class.__new__(handler_class)
     handler.path = path
     handler.headers = dict(headers or {})
+    handler.client_address = ("127.0.0.1", 12345)
     handler.rfile = io.BytesIO(body)
     handler.wfile = io.BytesIO()
     handler.responses = []
@@ -92,6 +108,86 @@ class ConsumerApiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.api = _load_module("consumer_unit_under_test", "consumer/server.py")
+
+    def test_login_issues_short_lived_jwt_accepted_by_actor(self):
+        password = "unit-test-password"
+        registry = json.dumps({
+            "unit-login": {
+                "consumer_ref": "consumer-unit-1",
+                "password_hash": _password_hash(password),
+            }
+        })
+        body = json.dumps({"login_id": "unit-login", "password": password}).encode("utf-8")
+        handler = _handler(
+            self.api.Handler,
+            "/api/v1/auth/login",
+            {"Content-Length": str(len(body)), "X-Forwarded-Proto": "https"},
+            body,
+        )
+        with patch.dict(os.environ, {"CONSUMER_AUTH_USERS_JSON": registry, "CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db") as db:
+                handler.do_POST()
+                response = handler.responses[0][1]
+                self.assertEqual(self.api.actor(_handler(self.api.Handler, "/", {"Authorization": "Bearer " + response["access_token"]})), "consumer-unit-1")
+        handler.send_json.assert_called_once()
+        self.assertEqual(handler.responses[0][0], 200)
+        self.assertEqual(response["token_type"], "Bearer")
+        self.assertEqual(response["expires_in"], 900)
+        claims = _decode_jwt_segment(response["access_token"].split(".")[1])
+        self.assertEqual(claims["role"], "consumer")
+        self.assertEqual(claims["consumer_ref"], "consumer-unit-1")
+        self.assertEqual(claims["exp"] - claims["iat"], 900)
+        self.assertTrue(claims["jti"])
+        db.assert_not_called()
+
+    def test_login_rejects_wrong_password_with_generic_401(self):
+        registry = json.dumps({
+            "unit-login": {
+                "consumer_ref": "consumer-unit-1",
+                "password_hash": _password_hash("correct-password"),
+            }
+        })
+        body = json.dumps({"login_id": "unit-login", "password": "wrong-password"}).encode("utf-8")
+        handler = _handler(
+            self.api.Handler,
+            "/api/v1/auth/login",
+            {"Content-Length": str(len(body)), "X-Forwarded-Proto": "https"},
+            body,
+        )
+        with patch.dict(os.environ, {"CONSUMER_AUTH_USERS_JSON": registry, "CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            handler.do_POST()
+        handler.send_json.assert_called_once_with(401, {"error": "unauthorized"})
+
+    def test_login_requires_local_https_proxy(self):
+        body = json.dumps({"login_id": "unit-login", "password": "x"}).encode("utf-8")
+        handler = _handler(self.api.Handler, "/api/v1/auth/login", {"Content-Length": str(len(body))}, body)
+        handler.client_address = ("192.0.2.10", 40000)
+        with patch.object(self.api, "db") as db:
+            handler.do_POST()
+        handler.send_json.assert_called_once_with(403, {"error": "secure_transport_required"})
+        db.assert_not_called()
+
+    def test_login_returns_503_when_auth_configuration_is_missing(self):
+        body = json.dumps({"login_id": "unit-login", "password": "password"}).encode("utf-8")
+        handler = _handler(
+            self.api.Handler,
+            "/api/v1/auth/login",
+            {"Content-Length": str(len(body)), "X-Forwarded-Proto": "https"},
+            body,
+        )
+        with patch.dict(os.environ, {"CONSUMER_AUTH_USERS_JSON": "", "CONSUMER_JWT_SECRET": "", "JWT_SECRET": ""}, clear=False):
+            handler.do_POST()
+        handler.send_json.assert_called_once_with(503, {"error": "auth_unavailable"})
+
+    def test_login_rejects_malformed_request(self):
+        handler = _handler(
+            self.api.Handler,
+            "/api/v1/auth/login",
+            {"Content-Length": "2", "X-Forwarded-Proto": "https"},
+            b"{}",
+        )
+        handler.do_POST()
+        handler.send_json.assert_called_once_with(400, {"error": "invalid_request"})
 
     def test_health_is_public_and_does_not_open_database(self):
         handler = _handler(self.api.Handler, "/health")
@@ -205,16 +301,78 @@ class MerchantApiTests(unittest.TestCase):
         self.assertIn("SELECT ROW_COUNT()", sql)
         self.assertEqual(run_sql.call_count, 1)
 
-    def test_unimplemented_publish_route_returns_not_found(self):
+    def test_publish_transitions_owned_draft_to_published(self):
         handler = _handler(
             self.api.Handler,
             "/api/coupons/23/publish",
             {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
         )
+        with patch.object(self.api, "run_sql", side_effect=[["draft"], ["1"]]) as run_sql:
+            handler.do_POST()
+        handler.send_json.assert_called_once_with(200, {"status": "published"})
+        self.assertEqual(run_sql.call_count, 2)
+        self.assertIn("id = 23", run_sql.call_args_list[0].args[0])
+        self.assertIn("merchant_ref", run_sql.call_args_list[0].args[0])
+        update_sql = run_sql.call_args_list[1].args[0]
+        self.assertIn("status='draft'", update_sql)
+        self.assertIn("SELECT ROW_COUNT()", update_sql)
+
+    def test_publish_requires_header_identity_not_body_value(self):
+        body = json.dumps({"merchant_ref": "merchant-unit-1"}).encode("utf-8")
+        handler = _handler(
+            self.api.Handler,
+            "/api/coupons/23/publish",
+            {"Content-Length": str(len(body))},
+            body,
+        )
         with patch.object(self.api, "run_sql") as run_sql:
             handler.do_POST()
-        handler.send_json.assert_called_once_with(404, {"error": "not_found"})
+        handler.send_json.assert_called_once_with(401, {"error": "merchant_ref_required"})
         run_sql.assert_not_called()
+
+    def test_publish_hides_coupon_owned_by_another_merchant(self):
+        handler = _handler(
+            self.api.Handler,
+            "/api/coupons/23/publish",
+            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+        )
+        with patch.object(self.api, "run_sql", return_value=[]) as run_sql:
+            handler.do_POST()
+        handler.send_json.assert_called_once_with(404, {"error": "not_found"})
+        run_sql.assert_called_once()
+
+    def test_publish_is_idempotent_for_already_published_coupon(self):
+        handler = _handler(
+            self.api.Handler,
+            "/api/coupons/23/publish",
+            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+        )
+        with patch.object(self.api, "run_sql", return_value=["published"]) as run_sql:
+            handler.do_POST()
+        handler.send_json.assert_called_once_with(200, {"status": "published"})
+        run_sql.assert_called_once()
+
+    def test_publish_rejects_closed_coupon(self):
+        handler = _handler(
+            self.api.Handler,
+            "/api/coupons/23/publish",
+            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+        )
+        with patch.object(self.api, "run_sql", return_value=["closed"]) as run_sql:
+            handler.do_POST()
+        handler.send_json.assert_called_once_with(409, {"error": "invalid_status"})
+        run_sql.assert_called_once()
+
+    def test_publish_race_rechecks_final_state(self):
+        handler = _handler(
+            self.api.Handler,
+            "/api/coupons/23/publish",
+            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+        )
+        with patch.object(self.api, "run_sql", side_effect=[["draft"], ["0"], ["published"]]) as run_sql:
+            handler.do_POST()
+        handler.send_json.assert_called_once_with(200, {"status": "published"})
+        self.assertEqual(run_sql.call_count, 3)
 
 
 class DashboardApiTests(unittest.TestCase):

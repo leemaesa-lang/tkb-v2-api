@@ -44,6 +44,56 @@ class Handler(BaseHTTPRequestHandler):
         if n < 1 or n > 65536: raise ValueError("invalid body")
         return json.loads(self.rfile.read(n))
 
+    def login(self):
+        try: data = self.body()
+        except Exception: return self.send_json(400, {"error": "invalid_request"})
+        if not isinstance(data, dict) or set(data) != {"login_id", "password"} or not isinstance(data.get("login_id"), str) or not isinstance(data.get("password"), str):
+            return self.send_json(400, {"error": "invalid_request"})
+        if not data["login_id"].strip() or len(data["login_id"]) > 128 or not data["password"] or len(data["password"]) > 1024:
+            return self.send_json(400, {"error": "invalid_request"})
+
+        raw_users = os.environ.get("CONSUMER_AUTH_USERS_JSON")
+        secret = os.environ.get("CONSUMER_JWT_SECRET") or os.environ.get("JWT_SECRET")
+        try:
+            if not raw_users or not secret or len(secret.encode("utf-8")) < 32: raise ValueError("missing auth configuration")
+            users = json.loads(raw_users)
+            if not isinstance(users, dict): raise ValueError("invalid auth registry")
+            parsed = {}
+            for login_id, entry in users.items():
+                if not isinstance(login_id, str) or not login_id or not isinstance(entry, dict):
+                    raise ValueError("invalid auth registry entry")
+                ref, encoded_hash = entry.get("consumer_ref"), entry.get("password_hash")
+                if not isinstance(ref, str) or not ref or not isinstance(encoded_hash, str):
+                    raise ValueError("invalid auth registry entry")
+                fields = encoded_hash.split("$")
+                if len(fields) != 4 or fields[0] != "pbkdf2_sha256":
+                    raise ValueError("invalid password hash")
+                iterations = int(fields[1])
+                salt = base64.b64decode(fields[2], validate=True)
+                digest = base64.b64decode(fields[3], validate=True)
+                if iterations < 210000 or iterations > 2000000 or not salt or len(digest) != hashlib.sha256().digest_size:
+                    raise ValueError("invalid password hash")
+                parsed[login_id] = (ref, iterations, salt, digest)
+        except Exception:
+            return self.send_json(503, {"error": "auth_unavailable"})
+
+        account = parsed.get(data["login_id"])
+        if account is None:
+            return self.send_json(401, {"error": "unauthorized"})
+        ref, iterations, salt, expected = account
+        actual = hashlib.pbkdf2_hmac("sha256", data["password"].encode("utf-8"), salt, iterations)
+        if not hmac.compare_digest(actual, expected):
+            return self.send_json(401, {"error": "unauthorized"})
+
+        now = int(time.time())
+        claims = {"role": "consumer", "consumer_ref": ref, "iat": now, "exp": now + 900, "jti": base64.urlsafe_b64encode(os.urandom(16)).rstrip(b"=").decode("ascii")}
+        header = {"alg": "HS256", "typ": "JWT"}
+        encode = lambda value: base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()).rstrip(b"=").decode("ascii")
+        signing_input = encode(header) + "." + encode(claims)
+        signature = hmac.new(secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
+        token = signing_input + "." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
+        return self.send_json(200, {"access_token": token, "token_type": "Bearer", "expires_in": 900})
+
     def do_GET(self):
         if self.path == "/health": return self.send_json(200, {"ok": True})
         try: actor(self)
@@ -61,6 +111,12 @@ class Handler(BaseHTTPRequestHandler):
         finally: conn.close()
 
     def do_POST(self):
+        if urlparse(self.path).path == "/api/v1/auth/login":
+            peer = getattr(self, "client_address", ("", 0))[0]
+            forwarded_proto = self.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
+            if peer not in {"127.0.0.1", "::1"} or forwarded_proto != "https":
+                return self.send_json(403, {"error": "secure_transport_required"})
+            return self.login()
         try: consumer_ref = actor(self)
         except Exception: return self.send_json(401, {"error": "unauthorized"})
         path = urlparse(self.path).path

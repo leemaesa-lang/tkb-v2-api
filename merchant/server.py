@@ -122,6 +122,47 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         redeem_match = re.fullmatch(r"/api/merchant/coupon-claims/([0-9]+)/redeem", path)
+        publish_match = re.fullmatch(r"/api/coupons/([0-9]+)/publish", path)
+        if publish_match:
+            merchant_ref = self.merchant_ref()
+            if not merchant_ref:
+                return self.send_json(401, {"error": "merchant_ref_required"})
+
+            coupon_id = int(publish_match.group(1))
+            select_sql = (
+                "SELECT status FROM coupons WHERE id = " + str(coupon_id)
+                + " AND merchant_ref = " + sql_text(merchant_ref) + ";"
+            )
+            try:
+                rows = run_sql(select_sql)
+                if not rows or not rows[0].strip():
+                    return self.send_json(404, {"error": "not_found"})
+
+                status = rows[0].strip()
+                if status == "published":
+                    return self.send_json(200, {"status": "published"})
+                if status != "draft":
+                    return self.send_json(409, {"error": "invalid_status"})
+
+                update_sql = (
+                    "UPDATE coupons SET status='published' WHERE id=" + str(coupon_id)
+                    + " AND merchant_ref=" + sql_text(merchant_ref)
+                    + " AND status='draft'; SELECT ROW_COUNT();"
+                )
+                update_rows = run_sql(update_sql)
+                affected = int(update_rows[-1].strip()) if update_rows else 0
+                if affected == 1:
+                    return self.send_json(200, {"status": "published"})
+
+                rows = run_sql(select_sql)
+                if not rows or not rows[0].strip():
+                    return self.send_json(404, {"error": "not_found"})
+                if rows[0].strip() == "published":
+                    return self.send_json(200, {"status": "published"})
+                return self.send_json(409, {"error": "invalid_status"})
+            except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+                return self.send_json(503, {"error": "database_error"})
+
         if path != "/api/coupons" and not redeem_match:
             return self.send_json(404, {"error": "not_found"})
 
