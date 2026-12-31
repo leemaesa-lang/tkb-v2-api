@@ -19,10 +19,13 @@ import hmac
 import json
 import os
 import re
+import stat
 import sys
 import time
 import uuid
 from datetime import timedelta
+from email import policy as email_policy
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse, urlsplit
 
@@ -36,10 +39,23 @@ import extensions
 ENV_PATH = "/opt/tkb-v2/merchant/.env"
 DB_KEYS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_PASS", "DB_NAME", "APP_PORT"}
 MAX_BODY_BYTES = 65536
+MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024
+MAX_VIDEO_UPLOAD_BYTES = 50 * 1024 * 1024
+MAX_MULTIPART_OVERHEAD_BYTES = 128 * 1024
+MAX_UPLOAD_REQUEST_BYTES = MAX_VIDEO_UPLOAD_BYTES + MAX_MULTIPART_OVERHEAD_BYTES
 JWT_TTL_SECONDS = 900
 IDEMPOTENCY_TTL_HOURS = 24
 PBKDF2_MIN_ITERATIONS = 210000
 PBKDF2_MAX_ITERATIONS = 2000000
+MEDIA_STORAGE_DIR = os.environ.get("MEDIA_STORAGE_DIR", os.path.join(SERVICE_DIR, "uploads", "media"))
+MEDIA_MIME_TYPES = {
+    "image/jpeg": ("image", ".jpg", MAX_IMAGE_UPLOAD_BYTES),
+    "image/png": ("image", ".png", MAX_IMAGE_UPLOAD_BYTES),
+    "image/webp": ("image", ".webp", MAX_IMAGE_UPLOAD_BYTES),
+    "video/mp4": ("video", ".mp4", MAX_VIDEO_UPLOAD_BYTES),
+    "video/webm": ("video", ".webm", MAX_VIDEO_UPLOAD_BYTES),
+}
+MEDIA_FILENAME_RE = re.compile(r"[0-9a-f]{32}\.(?:jpg|png|webp|mp4|webm)\Z")
 
 
 def load_config():
@@ -99,6 +115,32 @@ def normalize_media_url(value):
             or parsed.username is not None or parsed.password is not None):
         raise ApiError(400, "INVALID_MEDIA_URL", "Media URL must use HTTP or HTTPS.")
     return value
+
+
+def media_public_base_url():
+    value = os.environ.get("MEDIA_PUBLIC_BASE_URL", "").strip().rstrip("/")
+    if not value:
+        return ""
+    parsed = urlsplit(value)
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment):
+        raise RuntimeError("invalid media public base URL")
+    return value
+
+
+def media_signature_matches(mime_type, content):
+    if mime_type == "image/jpeg":
+        return content.startswith(b"\xff\xd8\xff") and content.endswith(b"\xff\xd9")
+    if mime_type == "image/png":
+        return content.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime_type == "image/webp":
+        return len(content) >= 12 and content.startswith(b"RIFF") and content[8:12] == b"WEBP"
+    if mime_type == "video/mp4":
+        return len(content) >= 12 and content[4:8] == b"ftyp"
+    if mime_type == "video/webm":
+        return content.startswith(b"\x1a\x45\xdf\xa3")
+    return False
 
 
 class ApiError(Exception):
@@ -261,6 +303,191 @@ class Handler(BaseHTTPRequestHandler):
     def send_error_obj(self, status, code, message, nested=True):
         return self.send_json(status, _error_payload(code, message, nested))
 
+    def read_media_file_part(self):
+        if self.headers.get("Transfer-Encoding"):
+            raise ApiError(400, "INVALID_MULTIPART", "Chunked upload bodies are not supported.")
+        raw_length = self.headers.get("Content-Length")
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError) as exc:
+            raise ApiError(400, "INVALID_MULTIPART", "A valid Content-Length is required.") from exc
+        if length <= 0:
+            raise ApiError(400, "FILE_REQUIRED", "A non-empty file field is required.")
+        if length > MAX_UPLOAD_REQUEST_BYTES:
+            raise ApiError(413, "REQUEST_TOO_LARGE", "The upload request is too large.")
+        content_type = self.headers.get("Content-Type", "")
+        if not content_type or "\r" in content_type or "\n" in content_type:
+            raise ApiError(400, "MULTIPART_REQUIRED", "multipart/form-data is required.")
+        try:
+            header = ("Content-Type: " + content_type + "\r\nMIME-Version: 1.0\r\n\r\n").encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ApiError(400, "INVALID_MULTIPART", "The multipart headers are invalid.") from exc
+        raw_body = self.rfile.read(length)
+        if len(raw_body) != length:
+            raise ApiError(400, "INCOMPLETE_UPLOAD", "The upload body is incomplete.")
+        try:
+            message = BytesParser(policy=email_policy.default).parsebytes(header + raw_body)
+            parts = list(message.iter_parts()) if message.is_multipart() else []
+        except Exception as exc:
+            raise ApiError(400, "INVALID_MULTIPART", "The multipart body is invalid.") from exc
+        if message.get_content_type() != "multipart/form-data" or not parts:
+            raise ApiError(400, "INVALID_MULTIPART", "A multipart file field is required.")
+        if len(parts) != 1:
+            raise ApiError(400, "INVALID_MULTIPART", "Exactly one file field is allowed.")
+        part = parts[0]
+        field_name = part.get_param("name", header="content-disposition")
+        submitted_filename = part.get_filename()
+        if (part.get_content_disposition() != "form-data" or field_name != "file"
+                or not isinstance(submitted_filename, str) or not submitted_filename):
+            raise ApiError(400, "FILE_REQUIRED", "The multipart field named file is required.")
+        mime_type = part.get_content_type().lower()
+        media_type = MEDIA_MIME_TYPES.get(mime_type)
+        if media_type is None:
+            raise ApiError(415, "UNSUPPORTED_MEDIA_TYPE", "This media MIME type is not allowed.")
+        content = part.get_payload(decode=True)
+        if not isinstance(content, bytes) or not content:
+            raise ApiError(400, "EMPTY_FILE", "The uploaded file is empty.")
+        if len(content) > media_type[2]:
+            raise ApiError(413, "FILE_TOO_LARGE", "The file exceeds the size limit for its media type.")
+        if not media_signature_matches(mime_type, content):
+            raise ApiError(415, "MEDIA_SIGNATURE_MISMATCH", "The file content does not match its MIME type.")
+        return mime_type, media_type, content
+
+    def handle_media_upload(self):
+        try:
+            self.require_actor()
+            mime_type, (kind, extension, _max_size), content = self.read_media_file_part()
+            public_base = media_public_base_url()
+        except ApiError as exc:
+            return self.send_error_obj(exc.status, exc.code, exc.message)
+        except Exception:
+            return self.send_error_obj(503, "MEDIA_STORAGE_UNAVAILABLE", "Media upload is unavailable.")
+
+        filename = uuid.uuid4().hex + extension
+        directory_fd = None
+        try:
+            storage_dir = os.path.abspath(os.path.expanduser(MEDIA_STORAGE_DIR))
+            os.makedirs(storage_dir, mode=0o750, exist_ok=True)
+            directory_fd = os.open(storage_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            file_fd = os.open(
+                filename,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o640,
+                dir_fd=directory_fd,
+            )
+            with os.fdopen(file_fd, "wb") as stored_file:
+                stored_file.write(content)
+        except OSError:
+            if directory_fd is not None:
+                try:
+                    os.unlink(filename, dir_fd=directory_fd)
+                except OSError:
+                    pass
+            return self.send_error_obj(503, "MEDIA_STORAGE_UNAVAILABLE", "Media storage is unavailable.")
+        finally:
+            if directory_fd is not None:
+                os.close(directory_fd)
+
+        path = "/uploads/media/" + filename
+        return self.send_json(201, {
+            "url": public_base + path,
+            "kind": kind,
+            "mime_type": mime_type,
+            "size_bytes": len(content),
+            "thumbnail_url": None,
+        })
+
+    def send_media_file(self, filename, include_body=True):
+        if not MEDIA_FILENAME_RE.fullmatch(filename):
+            return self.send_error_obj(404, "MEDIA_NOT_FOUND", "Media file was not found.")
+        directory_fd = None
+        try:
+            storage_dir = os.path.abspath(os.path.expanduser(MEDIA_STORAGE_DIR))
+            directory_fd = os.open(storage_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            file_fd = os.open(
+                filename,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                dir_fd=directory_fd,
+            )
+        except FileNotFoundError:
+            return self.send_error_obj(404, "MEDIA_NOT_FOUND", "Media file was not found.")
+        except OSError:
+            return self.send_error_obj(503, "MEDIA_STORAGE_UNAVAILABLE", "Media storage is unavailable.")
+        finally:
+            if directory_fd is not None:
+                os.close(directory_fd)
+
+        with os.fdopen(file_fd, "rb") as media_file:
+            info = os.fstat(media_file.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                return self.send_error_obj(404, "MEDIA_NOT_FOUND", "Media file was not found.")
+            size = info.st_size
+            mime_type = next(
+                mime for mime, (_kind, extension, _limit) in MEDIA_MIME_TYPES.items()
+                if filename.endswith(extension)
+            )
+            start, end, status = 0, size - 1, 200
+            range_header = self.headers.get("Range") if include_body else None
+            if range_header:
+                match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+                if not match or (not match.group(1) and not match.group(2)) or size <= 0:
+                    self.send_response(416)
+                    self.send_header("Content-Range", "bytes */" + str(size))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if not match.group(1):
+                    suffix = int(match.group(2))
+                    if suffix <= 0:
+                        self.send_response(416)
+                        self.send_header("Content-Range", "bytes */" + str(size))
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    start, end = max(0, size - suffix), size - 1
+                else:
+                    start = int(match.group(1))
+                    end = int(match.group(2)) if match.group(2) else size - 1
+                if start >= size or end < start:
+                    self.send_response(416)
+                    self.send_header("Content-Range", "bytes */" + str(size))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                end = min(end, size - 1)
+                status = 206
+
+            response_length = end - start + 1
+            self.send_response(status)
+            self.send_header("Content-Type", mime_type)
+            self.send_header("Content-Length", str(response_length))
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Disposition", "inline; filename=\"" + filename + "\"")
+            if status == 206:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            self.end_headers()
+            if include_body:
+                try:
+                    media_file.seek(start)
+                    remaining = response_length
+                    while remaining > 0:
+                        chunk = media_file.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+    def do_HEAD(self):
+        path = urlparse(self.path).path
+        if path.startswith("/uploads/media/"):
+            filename = path[len("/uploads/media/"):]
+            return self.send_media_file(filename, include_body=False)
+        return self.send_error_obj(404, "NOT_FOUND", "Not found.", nested=False)
+
     def read_json(self, required=True):
         raw_length = self.headers.get("Content-Length", "0")
         try:
@@ -303,6 +530,8 @@ class Handler(BaseHTTPRequestHandler):
         path = parsed.path
         if path == "/health":
             return self.send_json(200, {"ok": True})
+        if path.startswith("/uploads/media/"):
+            return self.send_media_file(path[len("/uploads/media/"):])
         detail_match = re.fullmatch(r"/api/coupons/([0-9]+)", path)
         if path != "/api/coupons" and not detail_match:
             try:
@@ -354,6 +583,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
+        if path == "/api/v1/business/media/upload":
+            return self.handle_media_upload()
         if path.startswith("/api/internal/v1/wallets/"):
             try:
                 if extensions.dispatch(self, "POST", path, parsed.query, None, db_connect):

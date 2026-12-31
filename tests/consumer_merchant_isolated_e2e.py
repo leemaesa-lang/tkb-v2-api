@@ -16,16 +16,19 @@ import http.client
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.parse
 import uuid
+import zlib
 from pathlib import Path
 
 MYSQL = shutil.which("mariadb")
@@ -35,6 +38,36 @@ MYSQL_SOCKET = os.environ.get("COUPON_E2E_MYSQL_SOCKET")
 DB_PORT = int(os.environ.get("COUPON_E2E_DB_PORT", "3306"))
 MEDIA_MIGRATION = Path(__file__).resolve().parents[1] / "migrations" / "20261231_coupon_media_fields.sql"
 CURRENT_STAGE = "preflight"
+
+
+def make_test_png():
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xffffffff))
+
+    pixels = b"\x00" + bytes((240, 96, 24, 255)) * 2
+    pixels += b"\x00" + bytes((32, 120, 220, 255)) * 2
+    header = struct.pack(">IIBBBBB", 2, 2, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header)
+            + chunk(b"IDAT", zlib.compress(pixels)) + chunk(b"IEND", b""))
+
+
+def make_test_mp4(work_dir):
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required to generate the isolated MP4 fixture")
+    fixture_path = work_dir / "qa-e2e-tiny.mp4"
+    result = subprocess.run(
+        [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=16x16:r=2:d=0.5",
+         "-an", "-c:v", "mpeg4", "-movflags", "+faststart", "-y", str(fixture_path)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
+    )
+    if result.returncode != 0:
+        raise RuntimeError("ffmpeg could not generate the isolated MP4 fixture")
+    content = fixture_path.read_bytes()
+    if len(content) < 12 or content[4:8] != b"ftyp":
+        raise RuntimeError("generated isolated video is not an MP4 file")
+    return content
 
 
 def root_sql(sql, check=True):
@@ -90,6 +123,49 @@ def http_json(port, method, path, payload=None, headers=None):
         raw = response.read()
         parsed = json.loads(raw.decode("utf-8")) if raw else {}
         return response.status, parsed
+    finally:
+        conn.close()
+
+
+def http_multipart(port, path, filename, mime_type, content, headers=None, field_name="file"):
+    boundary = "----CouponMediaE2E" + secrets.token_hex(12)
+    if any(ch in filename for ch in '\r\n"') or any(ch in field_name for ch in '\r\n"'):
+        raise ValueError("unsafe test multipart header value")
+    body = (
+        ("--" + boundary + "\r\n").encode("ascii")
+        + (f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n').encode("ascii")
+        + (f"Content-Type: {mime_type}\r\n\r\n").encode("ascii")
+        + content
+        + ("\r\n--" + boundary + "--\r\n").encode("ascii")
+    )
+    request_headers = dict(headers or {})
+    request_headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
+    request_headers["Content-Length"] = str(len(body))
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        conn.request("POST", path, body=body, headers=request_headers)
+        response = conn.getresponse()
+        raw = response.read()
+        parsed = json.loads(raw.decode("utf-8")) if raw else {}
+        return response.status, parsed
+    finally:
+        conn.close()
+
+
+def http_media_get(port, url, headers=None):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme:
+        if parsed.scheme != "http" or parsed.hostname != "127.0.0.1" or parsed.port != port:
+            raise RuntimeError("test media URL escaped the loopback API origin")
+        path = parsed.path + (("?" + parsed.query) if parsed.query else "")
+    else:
+        path = url
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        conn.request("GET", path, headers=dict(headers or {}))
+        response = conn.getresponse()
+        content = response.read()
+        return response.status, response.getheader("Content-Type", ""), content, response.getheaders()
     finally:
         conn.close()
 
@@ -405,6 +481,8 @@ CREATE TABLE `{db_name}`.campaigns (
             "LANG": "C.UTF-8",
             "MERCHANT_JWT_SECRET": jwt_secret,
             "REDEMPTION_CODE_SECRET": redemption_secret,
+            "MEDIA_STORAGE_DIR": str(work / "media_storage"),
+            "MEDIA_PUBLIC_BASE_URL": f"http://127.0.0.1:{merchant_port}",
         }
         python = sys.executable
         consumer_proc = start_service(python, consumer_copy, consumer_env, consumer_dir, processes)
@@ -637,29 +715,107 @@ CREATE TABLE `{db_name}`.campaigns (
 
         CURRENT_STAGE = "coupon media create/edit/publish and consumer round-trip"
         media_headers = {"Authorization": "Bearer " + merchant_token, "X-Merchant-Ref": merchant_ref}
-        image_url = "https://media.qa.invalid/coupon/qa-e2e-image.jpg"
-        video_url = "https://media.qa.invalid/coupon/qa-e2e-video.mp4"
-        thumbnail_url = "https://media.qa.invalid/coupon/qa-e2e-video-thumb.jpg"
+        upload_path = "/api/v1/business/media/upload"
+        test_png = make_test_png()
+        test_mp4 = make_test_mp4(work)
+        expect(test_png.startswith(b"\x89PNG\r\n\x1a\n"), "generated image fixture has PNG signature")
+        expect(test_mp4[4:8] == b"ftyp", "generated video fixture has MP4 signature")
+        unauth_upload_status, unauth_upload_body = http_multipart(
+            merchant_port, upload_path, "unauth.png", "image/png", test_png
+        )
+        expect(
+            unauth_upload_status == 401 and get_error_code(unauth_upload_body) == "AUTH_REQUIRED",
+            "media upload requires merchant bearer token",
+        )
+        wrong_field_status, wrong_field_body = http_multipart(
+            merchant_port, upload_path, "ignored.png", "image/png", test_png,
+            media_headers, field_name="other",
+        )
+        expect(
+            wrong_field_status == 400 and get_error_code(wrong_field_body) == "FILE_REQUIRED",
+            "media upload requires multipart file field",
+        )
+        unsupported_status, unsupported_body = http_multipart(
+            merchant_port, upload_path, "unsupported.gif", "image/gif", test_png, media_headers
+        )
+        expect(
+            unsupported_status == 415 and get_error_code(unsupported_body) == "UNSUPPORTED_MEDIA_TYPE",
+            "unsupported media MIME rejected",
+        )
+        mismatch_status, mismatch_body = http_multipart(
+            merchant_port, upload_path, "mismatch.png", "image/png", test_mp4, media_headers
+        )
+        expect(
+            mismatch_status == 415 and get_error_code(mismatch_body) == "MEDIA_SIGNATURE_MISMATCH",
+            "media bytes must match declared MIME",
+        )
+        oversized_image = b"\x89PNG\r\n\x1a\n" + (b"\0" * (10 * 1024 * 1024))
+        oversized_status, oversized_body = http_multipart(
+            merchant_port, upload_path, "oversized.png", "image/png", oversized_image, media_headers
+        )
+        expect(
+            oversized_status == 413 and get_error_code(oversized_body) == "FILE_TOO_LARGE",
+            "image upload size limit enforced",
+        )
+
+        image_status, image_body = http_multipart(
+            merchant_port, upload_path, "../../escape.png", "image/png", test_png, media_headers
+        )
+        expect(
+            image_status == 201 and image_body.get("kind") == "image"
+            and image_body.get("mime_type") == "image/png"
+            and image_body.get("size_bytes") == len(test_png)
+            and image_body.get("thumbnail_url") is None
+            and re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/uploads/media/[0-9a-f]{32}\.png", image_body.get("url", "")),
+            "merchant uploads PNG to UUID-only media path",
+        )
+        image_url = image_body["url"]
+        image_get_status, image_get_type, image_get_bytes, _ = http_media_get(merchant_port, image_url)
+        expect(
+            image_get_status == 200 and image_get_type == "image/png" and image_get_bytes == test_png,
+            "uploaded image served byte-exactly with Content-Type",
+        )
+
+        video_status, video_body = http_multipart(
+            merchant_port, upload_path, "clip.mp4", "video/mp4", test_mp4, media_headers
+        )
+        expect(
+            video_status == 201 and video_body.get("kind") == "video"
+            and video_body.get("mime_type") == "video/mp4"
+            and video_body.get("size_bytes") == len(test_mp4)
+            and video_body.get("thumbnail_url") is None
+            and re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/uploads/media/[0-9a-f]{32}\.mp4", video_body.get("url", "")),
+            "merchant uploads MP4 to UUID-only media path",
+        )
+        video_url = video_body["url"]
+        video_get_status, video_get_type, video_get_bytes, _ = http_media_get(merchant_port, video_url)
+        expect(
+            video_get_status == 200 and video_get_type == "video/mp4" and video_get_bytes == test_mp4,
+            "uploaded MP4 served byte-exactly with Content-Type",
+        )
+        range_status, range_type, range_bytes, range_headers = http_media_get(
+            merchant_port, video_url, {"Range": "bytes=0-7"}
+        )
+        expect(
+            range_status == 206 and range_type == "video/mp4" and range_bytes == test_mp4[:8]
+            and any(name.lower() == "content-range" and value == f"bytes 0-7/{len(test_mp4)}" for name, value in range_headers),
+            "video static route supports byte ranges",
+        )
+        traversal_status, _, _, _ = http_media_get(merchant_port, "/uploads/media/../../etc/passwd")
+        expect(traversal_status == 404, "media static route blocks path traversal")
+
+        thumbnail_url = None
         create_status, create_body = http_json(
             merchant_port, "POST", "/api/coupons",
-            {"title": "qa-e2e-media-" + tag, "image_url": image_url}, media_headers,
+            {"title": "qa-e2e-media-" + tag, "image_url": image_url, "video_url": video_url,
+             "thumbnail_url": thumbnail_url}, media_headers,
         )
         media_coupon_id = create_body.get("id")
         expect(
             create_status == 201 and isinstance(media_coupon_id, int)
-            and create_body.get("image_url") == image_url and create_body.get("video_url") is None
+            and create_body.get("image_url") == image_url and create_body.get("video_url") == video_url
             and create_body.get("thumbnail_url") is None,
-            "merchant creates media coupon with null defaults",
-        )
-        patch_status, patch_body = http_json(
-            merchant_port, "PATCH", f"/api/coupons/{media_coupon_id}",
-            {"image_url": image_url, "video_url": video_url, "thumbnail_url": thumbnail_url}, media_headers,
-        )
-        edited = patch_body.get("coupon", {})
-        expect(
-            patch_status == 200 and (edited.get("image_url"), edited.get("video_url"), edited.get("thumbnail_url"))
-            == (image_url, video_url, thumbnail_url),
-            "merchant edits and re-reads all media URLs",
+            "merchant creates coupon with uploaded media URLs",
         )
         merchant_detail_status, merchant_detail_body = http_json(
             merchant_port, "GET", f"/api/coupons/{media_coupon_id}", headers=media_headers
