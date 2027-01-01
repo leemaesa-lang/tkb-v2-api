@@ -244,15 +244,17 @@ class ConsumerApiTests(unittest.TestCase):
         connection.commit.assert_called_once()
         connection.close.assert_called_once()
 
-    def test_claim_inserts_once_and_reads_last_insert_id_on_same_connection(self):
+    def test_claim_uses_public_uuid_and_idempotency_key_and_updates_count(self):
         token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
+        coupon_public_id = "123e4567-e89b-12d3-a456-426614174000"
         handler = _handler(
             self.api.Handler,
-            "/api/v1/coupons/7/claims",
-            {"Authorization": "Bearer " + token},
+            f"/api/v1/coupons/{coupon_public_id}/claims",
+            {"Authorization": "Bearer " + token, "Idempotency-Key": "claim-unit-1"},
         )
         cursor = Mock()
-        cursor.fetchone.side_effect = [{"id": 7}, None, {"LAST_INSERT_ID()": 42}]
+        cursor.fetchone.side_effect = [{"id": 7, "coupon_public_id": coupon_public_id}, None, None]
+        cursor.lastrowid = 42
         connection = Mock()
         connection.cursor.return_value = cursor
 
@@ -261,18 +263,20 @@ class ConsumerApiTests(unittest.TestCase):
                 handler.do_POST()
 
         handler.send_json.assert_called_once_with(
-            201, {"id": 42, "coupon_id": "7", "status": "claimed"}
+            201, {"id": "42", "coupon_id": coupon_public_id, "status": "claimed"}
         )
-        self.assertEqual(cursor.execute.call_count, 4)
-        self.assertIn("INSERT INTO coupon_claims", cursor.execute.call_args_list[2].args[0])
-        self.assertEqual(cursor.execute.call_args_list[3].args[0], "SELECT LAST_INSERT_ID()")
+        self.assertEqual(cursor.execute.call_count, 6)
+        self.assertIn("coupon_claim_idempotency", cursor.execute.call_args_list[1].args[0])
+        self.assertIn("INSERT INTO coupon_claims", cursor.execute.call_args_list[3].args[0])
+        self.assertIn("UPDATE coupons SET claimed_count", cursor.execute.call_args_list[4].args[0])
+        self.assertIn("INSERT INTO coupon_claim_idempotency", cursor.execute.call_args_list[5].args[0])
         connection.commit.assert_called_once()
         connection.close.assert_called_once()
 
     def test_claim_cancel_accepts_numeric_id_and_updates_only_claimed_row(self):
         token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
         handler = _handler(self.api.Handler, "/api/v1/claims/42/cancel", {"Authorization": "Bearer " + token})
-        cursor = Mock(); cursor.fetchone.return_value = {"ROW_COUNT()": 1}
+        cursor = Mock(); cursor.fetchone.return_value = {"coupon_id": 7}; cursor.rowcount = 1
         connection = Mock(); connection.cursor.return_value = cursor
         with patch.dict(os.environ, {"CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
             with patch.object(self.api, "db", return_value=connection): handler.do_POST()
@@ -444,7 +448,7 @@ class MerchantApiTests(unittest.TestCase):
         cursor.fetchone.side_effect = [
             {"store_public_id": "store-path", "merchant_ref": "internal-ref"}, {"id": 7}
         ]
-        cursor.fetchall.return_value = [{"id": 42, "status": "CLAIMED", "claimed_at": "2027-01-01T10:00:00+09:00"}]
+        cursor.fetchall.return_value = [{"id": 42, "status": "CLAIMED", "claimed_at": "2027-01-01T10:00:00+09:00", "redeemed_at": None}]
         connection = self._conn(cursor)
         handler = _handler(self.api.Handler,
             "/api/v1/business/stores/store-path/coupons/coupon-path/claims",
@@ -470,9 +474,13 @@ class MerchantApiTests(unittest.TestCase):
         self.assertEqual(cursor.execute.call_count, 1)
         connection.rollback.assert_called_once()
 
-    def test_redeem_fails_closed_without_pin_verifier(self):
+    def test_redeem_rejects_wrong_pin_without_changing_claim(self):
+        salt = b"0123456789abcdef"
+        saved_hash = hashlib.pbkdf2_hmac("sha256", b"9999", salt, 310000)
         cursor = Mock(); cursor.fetchone.side_effect = [
-            {"store_public_id": "store-path", "merchant_ref": "internal-ref"}, {"id": 7}, {"id": 42, "status": "claimed"}
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"}, None,
+            {"id": 7}, {"id": 42, "status": "claimed"},
+            {"pin_salt": salt, "pin_hash": saved_hash, "pin_iterations": 310000},
         ]
         connection = self._conn(cursor)
         body = json.dumps({"pin": "1234"}).encode()
@@ -481,14 +489,20 @@ class MerchantApiTests(unittest.TestCase):
             {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body)), "Idempotency-Key": "redeem-key"}, body)
         with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
             with patch.object(self.api, "db", return_value=connection): handler.do_POST()
-        self.assertEqual(handler.responses[0][0], 503)
-        self.assertEqual(handler.responses[0][1]["code"], "PIN_VERIFIER_UNAVAILABLE")
+        self.assertEqual(handler.responses[0][0], 403)
+        self.assertEqual(handler.responses[0][1]["code"], "INVALID_COUPON_PIN")
         self.assertFalse(any("UPDATE coupon_claims" in call.args[0] for call in cursor.execute.call_args_list))
         connection.rollback.assert_called_once()
 
     def test_redeem_transitions_only_owned_claim_and_returns_lowercase_status(self):
+        salt = b"0123456789abcdef"
+        saved_hash = hashlib.pbkdf2_hmac("sha256", b"1234", salt, 310000)
+        redeemed_at = "2027-01-01T10:30:00+00:00"
         cursor = Mock(); cursor.fetchone.side_effect = [
-            {"store_public_id": "store-path", "merchant_ref": "internal-ref"}, {"id": 7}, {"id": 42, "status": "claimed"}
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"}, None,
+            {"id": 7}, {"id": 42, "status": "claimed"},
+            {"pin_salt": salt, "pin_hash": saved_hash, "pin_iterations": 310000},
+            {"redeemed_at": redeemed_at},
         ]; cursor.rowcount = 1
         connection = self._conn(cursor)
         body = json.dumps({"pin": "1234"}).encode()
@@ -496,12 +510,16 @@ class MerchantApiTests(unittest.TestCase):
             "/api/v1/business/stores/store-path/coupons/coupon-path/claims/42/redeem",
             {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body)), "Idempotency-Key": "redeem-key"}, body)
         with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
-            with patch.object(self.api, "db", return_value=connection):
-                with patch.object(self.api.Handler, "_verify_coupon_pin", return_value=True): handler.do_POST()
-        self.assertEqual(handler.responses[0], (200, {"claimPublicId": "42", "couponPublicId": "coupon-path", "status": "redeemed"}))
-        update_sql, update_params = cursor.execute.call_args_list[-1].args
+            with patch.object(self.api, "db", return_value=connection): handler.do_POST()
+        self.assertEqual(handler.responses[0], (200, {
+            "claimPublicId": "42", "couponPublicId": "coupon-path", "status": "redeemed",
+            "redeemedAt": redeemed_at,
+        }))
+        update_sql, update_params = cursor.execute.call_args_list[-3].args
         self.assertIn("status = 'redeemed'", update_sql)
         self.assertEqual(update_params, (42, 7))
+        self.assertIn("redeemed_at = NOW(6)", update_sql)
+        self.assertIn("INSERT INTO coupon_redemption_idempotency", cursor.execute.call_args_list[-1].args[0])
         connection.commit.assert_called_once()
 
     def test_refresh_rotates_the_stored_hash_and_returns_a_new_token_pair(self):
@@ -690,14 +708,19 @@ class DashboardApiTests(unittest.TestCase):
 
     def test_public_coupon_list_is_unauthenticated_and_excludes_internal_fields(self):
         handler = _handler(self.api.Handler, "/api/public/coupons")
-        with patch.object(self.api, "query_ro", return_value=[["7", "Unit", "published", "2027-01-01"]]) as query_ro:
+        coupon = {
+            "id": "123e4567-e89b-12d3-a456-426614174000", "title": "Unit", "status": "published",
+            "image_url": None, "video_url": None, "thumbnail_url": None, "discount_type": "AMOUNT",
+            "discount_value": 500, "expires_at": "2027-02-01", "issued_count": 4,
+            "claimed_count": 1, "store_name": "Unit Store", "rules": {"minimumPurchase": 1000},
+        }
+        with patch.object(self.api, "query_ro", return_value=[[json.dumps(coupon)]]) as query_ro:
             handler.do_GET()
-        self.assertEqual(handler.responses[0], (200, {"coupons": [{
-            "id": 7, "title": "Unit", "status": "published", "created_at": "2027-01-01"
-        }]}))
+        self.assertEqual(handler.responses[0], (200, {"coupons": [coupon]}))
         query = query_ro.call_args.args[0]
         self.assertIn("status = 'published'", query)
-        self.assertNotIn("merchant_ref", query)
+        self.assertIn("store_name", query)
+        self.assertNotIn("merchant_ref", coupon)
         with patch.object(self.api, "query_ro", return_value=[]) as query_ro:
             empty = _handler(self.api.Handler, "/api/public/coupons")
             empty.do_GET()
@@ -748,6 +771,59 @@ class DashboardApiTests(unittest.TestCase):
             404, {"code": "NOT_FOUND", "message": "매장을 찾을 수 없습니다."}
         )
         query_ro.assert_called_once()
+
+    def test_coupon_aggregate_requires_dashboard_scope_and_store_allowlist(self):
+        store_id = "store-public-unit"
+        coupon_id = "123e4567-e89b-12d3-a456-426614174004"
+        token = _jwt({
+            "role": "dashboard_admin", "scope": ["coupon_aggregate:read"],
+            "store_public_ids": [store_id], "exp": int(time.time()) + 300,
+        })
+        aggregate = {
+            "couponPublicId": coupon_id, "title": "Unit", "status": "published",
+            "claimsCount": 2, "redeemedCount": 1, "aggregatedAt": "2027-01-01T04:00:00.000000Z",
+        }
+        handler = _handler(
+            self.api.Handler,
+            f"/api/v1/dashboard/stores/{store_id}/coupons/aggregate",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro", side_effect=[[['internal-ref']], [[json.dumps(aggregate)]]]) as query_ro:
+                handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {"coupons": [aggregate]}))
+        self.assertIn("store_ownerships", query_ro.call_args_list[0].args[0])
+        self.assertIn("LEFT JOIN coupon_claims", query_ro.call_args_list[1].args[0])
+        self.assertIn("CAST(COUNT(cc.id) AS UNSIGNED)", query_ro.call_args_list[1].args[0])
+        self.assertIn("AS UNSIGNED)", query_ro.call_args_list[1].args[0])
+
+        denied = _handler(
+            self.api.Handler,
+            f"/api/v1/dashboard/stores/{store_id}/coupons/aggregate",
+            {"Authorization": "Bearer " + _jwt({
+                "role": "dashboard_admin", "scope": [], "store_public_ids": [store_id],
+                "exp": int(time.time()) + 300,
+            })},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro") as query_ro:
+                denied.do_GET()
+        self.assertEqual(denied.responses[0][0], 401)
+        query_ro.assert_not_called()
+
+        unlisted = _handler(
+            self.api.Handler,
+            f"/api/v1/dashboard/stores/{store_id}/coupons/aggregate",
+            {"Authorization": "Bearer " + _jwt({
+                "role": "dashboard_admin", "scope": ["coupon_aggregate:read"],
+                "store_public_ids": ["other-store"], "exp": int(time.time()) + 300,
+            })},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro") as query_ro:
+                unlisted.do_GET()
+        self.assertEqual(unlisted.responses[0][0], 404)
+        query_ro.assert_not_called()
 
     def test_unknown_route_returns_not_found_without_query(self):
         handler = _handler(self.api.Handler, "/api/unknown")
