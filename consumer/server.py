@@ -38,6 +38,14 @@ def public_coupon_dto(row):
     if isinstance(rules, str):
         try: rules = json.loads(rules)
         except (TypeError, ValueError): rules = None
+    region_codes = row.get("target_region_codes")
+    if isinstance(region_codes, str):
+        region_codes = json.loads(region_codes)
+    if region_codes is not None:
+        if (not isinstance(region_codes, list) or len(region_codes) > 4000
+                or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{10}", code) for code in region_codes)
+                or len(set(region_codes)) != len(region_codes)):
+            raise ValueError("invalid target region codes")
     return {
         "id": str(row["coupon_public_id"]), "title": row["title"],
         "status": row["status"], "image_url": None, "video_url": None,
@@ -45,6 +53,7 @@ def public_coupon_dto(row):
         "discount_value": row.get("discount_value"), "expires_at": row.get("expires_at"),
         "issued_count": row.get("issued_count"), "claimed_count": row.get("claimed_count"),
         "store_name": row.get("store_name"), "rules": rules,
+        "region_codes": region_codes,
     }
 
 class Handler(BaseHTTPRequestHandler):
@@ -118,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
                 cur = conn.cursor(dictionary=True)
                 projection = (
                     "SELECT c.coupon_public_id, c.title, c.status, c.discount_type, c.discount_value, "
-                    "c.expires_at, c.issued_count, c.claimed_count, c.rules_json, "
+                    "c.expires_at, c.issued_count, c.claimed_count, c.rules_json, c.target_region_codes, "
                     "(SELECT MAX(so.store_name) FROM store_ownerships so "
                     "WHERE so.merchant_ref=c.merchant_ref AND so.status='ACTIVE') AS store_name "
                     "FROM coupons c WHERE c.status='published'"

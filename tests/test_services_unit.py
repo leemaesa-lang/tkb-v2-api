@@ -219,6 +219,54 @@ class ConsumerApiTests(unittest.TestCase):
         handler.send_json.assert_called_once_with(200, {"ok": True})
         db.assert_not_called()
 
+    def test_public_coupon_dto_includes_valid_target_region_codes_and_keeps_unassigned_null(self):
+        row = {
+            "coupon_public_id": "coupon-region-1", "title": "Gangnam", "status": "published",
+            "target_region_codes": json.dumps(["1168010100", "1168010300"]),
+        }
+        dto = self.api.public_coupon_dto(row)
+        self.assertEqual(dto["region_codes"], ["1168010100", "1168010300"])
+        self.assertEqual(dto["id"], "coupon-region-1")
+        self.assertIsNone(self.api.public_coupon_dto({
+            "coupon_public_id": "coupon-unassigned", "title": "Unassigned", "status": "published",
+            "target_region_codes": None,
+        })["region_codes"])
+        with self.assertRaises(ValueError):
+            self.api.public_coupon_dto({
+                "coupon_public_id": "coupon-invalid", "title": "Invalid", "status": "published",
+                "target_region_codes": json.dumps(["Gangnam"]),
+            })
+
+    def test_public_coupon_list_selects_target_region_codes(self):
+        handler = _handler(self.api.Handler, "/api/public/coupons")
+        cursor = Mock()
+        cursor.fetchall.return_value = [{
+            "coupon_public_id": "coupon-region-1", "title": "Gangnam", "status": "published",
+            "target_region_codes": ["1168010100"],
+        }]
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        with patch.object(self.api, "db", return_value=connection):
+            handler.do_GET()
+        self.assertEqual(handler.responses[0][1]["coupons"][0]["region_codes"], ["1168010100"])
+        self.assertIn("c.target_region_codes", cursor.execute.call_args.args[0])
+        connection.commit.assert_called_once()
+
+    def test_public_coupon_detail_selects_target_region_codes(self):
+        handler = _handler(self.api.Handler, "/api/public/coupons/coupon-region-1")
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "coupon_public_id": "coupon-region-1", "title": "Gangnam", "status": "published",
+            "target_region_codes": ["1168010100"],
+        }
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        with patch.object(self.api, "db", return_value=connection):
+            handler.do_GET()
+        self.assertEqual(handler.responses[0][1]["coupon"]["region_codes"], ["1168010100"])
+        self.assertIn("c.target_region_codes", cursor.execute.call_args.args[0])
+        connection.commit.assert_called_once()
+
     def test_coupon_list_rejects_missing_bearer_token(self):
         handler = _handler(self.api.Handler, "/api/v1/coupons")
         with patch.object(self.api, "db") as db:
@@ -565,9 +613,10 @@ class MerchantApiTests(unittest.TestCase):
         row = {"coupon_public_id": "coupon-1", "merchant_ref": "internal-ref", "title": "Unit",
                "status": "DRAFT", "discount_type": "AMOUNT", "discount_value": 500,
                "expires_at": "2027-02-01T00:00:00Z", "issued_count": 4, "claimed_count": 1,
-               "rules_json": json.dumps(rules)}
+               "rules_json": json.dumps(rules), "target_region_codes": json.dumps(["1168010100"])}
         dto = handler._coupon_dto(row, "store-path")
         self.assertEqual(dto["rulesJson"], rules)
+        self.assertEqual(dto["targetRegionCodes"], ["1168010100"])
         self.assertNotIn("merchant_ref", dto)
         self.assertNotIn("id", dto)
 
@@ -575,7 +624,8 @@ class MerchantApiTests(unittest.TestCase):
         body = json.dumps({
             "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
             "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
-            "rulesJson": {"minimumPurchase": 1000}, "merchant_ref": "attacker-ref",
+            "rulesJson": {"minimumPurchase": 1000}, "targetRegionCodes": ["1168010100", "1168010300"],
+            "merchant_ref": "attacker-ref",
         }).encode()
         cursor = Mock()
         cursor.fetchone.return_value = {
@@ -595,12 +645,39 @@ class MerchantApiTests(unittest.TestCase):
         self.assertEqual(status, 201)
         self.assertEqual(response["storePublicId"], "store-path")
         self.assertEqual(response["status"], "draft")
+        self.assertEqual(response["targetRegionCodes"], ["1168010100", "1168010300"])
         insert_sql, insert_params = cursor.execute.call_args_list[1].args
         self.assertIn("INSERT INTO coupons", insert_sql)
+        self.assertIn("target_region_codes", insert_sql)
         self.assertEqual(insert_params[1], "verified-internal-ref")
+        self.assertEqual(json.loads(insert_params[-1]), ["1168010100", "1168010300"])
         self.assertNotIn("attacker-ref", repr(insert_params))
         self.assertNotIn("attacker-header", repr(insert_params))
         connection.commit.assert_called_once()
+
+    def test_coupon_creation_rejects_unverified_region_labels(self):
+        body = json.dumps({
+            "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
+            "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
+            "rulesJson": {"minimumPurchase": 1000}, "targetRegionCodes": ["강남구"],
+        }).encode()
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "store_public_id": "store-path", "merchant_ref": "verified-internal-ref",
+            "store_name": "Unit", "industry": None, "phone": None, "status": "ACTIVE",
+        }
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body,
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        self.assertEqual(handler.responses[0], (400, {
+            "code": "INVALID_REQUEST", "message": "쿠폰 정보를 확인해 주세요."
+        }))
+        self.assertEqual(cursor.execute.call_count, 1)
 
     def test_wallet_ledger_returns_documented_six_field_rows_for_owned_store(self):
         cursor = Mock()

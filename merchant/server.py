@@ -225,6 +225,9 @@ class Handler(BaseHTTPRequestHandler):
         rules_json = row.get("rules_json")
         if isinstance(rules_json, str):
             rules_json = json.loads(rules_json)
+        target_region_codes = row.get("target_region_codes")
+        if isinstance(target_region_codes, str):
+            target_region_codes = json.loads(target_region_codes)
         return {
             "couponPublicId": row["coupon_public_id"],
             "storePublicId": store_public_id,
@@ -236,6 +239,7 @@ class Handler(BaseHTTPRequestHandler):
             "issuedCount": row["issued_count"],
             "claimedCount": row["claimed_count"],
             "rulesJson": rules_json,
+            "targetRegionCodes": target_region_codes,
         }
 
     def do_GET(self):
@@ -328,7 +332,7 @@ class Handler(BaseHTTPRequestHandler):
             elif resource == "coupons":
                 cursor.execute(
                     "SELECT coupon_public_id, title, status, discount_type, discount_value, expires_at, "
-                    "issued_count, claimed_count, rules_json FROM coupons WHERE merchant_ref = %s ORDER BY created_at DESC",
+                    "issued_count, claimed_count, rules_json, target_region_codes FROM coupons WHERE merchant_ref = %s ORDER BY created_at DESC",
                     (store["merchant_ref"],),
                 )
                 result = {"coupons": [self._coupon_dto(row, store_public_id)
@@ -660,12 +664,19 @@ class Handler(BaseHTTPRequestHandler):
         expires_at = body.get("expiresAt")
         issued_count = body.get("issuedCount")
         rules = body.get("rulesJson")
+        target_region_codes = body.get("targetRegionCodes")
         if (not isinstance(title, str) or not title.strip() or len(title.strip()) > 120
                 or not isinstance(discount_type, str) or not discount_type or len(discount_type) > 32
                 or isinstance(discount_value, bool) or not isinstance(discount_value, int) or discount_value <= 0
                 or not isinstance(expires_at, str) or not expires_at
                 or isinstance(issued_count, bool) or not isinstance(issued_count, int) or not 1 <= issued_count <= 2147483647
-                or not isinstance(rules, (dict, list))):
+                or not isinstance(rules, (dict, list))
+                or (target_region_codes is not None and (
+                    not isinstance(target_region_codes, list) or len(target_region_codes) > 4000
+                    or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{10}", code)
+                           for code in target_region_codes)
+                    or len(set(target_region_codes)) != len(target_region_codes)
+                ))):
             conn.rollback()
             return self.error(400, "INVALID_REQUEST", "쿠폰 정보를 확인해 주세요.")
         try:
@@ -676,10 +687,11 @@ class Handler(BaseHTTPRequestHandler):
         coupon_id = str(uuid.uuid4())
         cursor.execute(
             "INSERT INTO coupons (coupon_public_id, merchant_ref, title, status, discount_type, discount_value, "
-            "expires_at, issued_count, claimed_count, rules_json, created_at) "
-            "VALUES (%s, %s, %s, 'draft', %s, %s, %s, %s, 0, %s, NOW(6))",
+            "expires_at, issued_count, claimed_count, rules_json, target_region_codes, created_at) "
+            "VALUES (%s, %s, %s, 'draft', %s, %s, %s, %s, 0, %s, %s, NOW(6))",
             (coupon_id, store["merchant_ref"], title.strip(), discount_type, discount_value,
-             expires_value, issued_count, json.dumps(rules, ensure_ascii=False, separators=(",", ":"))),
+             expires_value, issued_count, json.dumps(rules, ensure_ascii=False, separators=(",", ":")),
+             json.dumps(target_region_codes, separators=(",", ":")) if target_region_codes is not None else None),
         )
         conn.commit()
         return self.send_json(201, {
@@ -687,6 +699,7 @@ class Handler(BaseHTTPRequestHandler):
             "title": title.strip(), "status": "draft", "discountType": discount_type,
             "discountValue": discount_value, "expiresAt": expires_value.isoformat(timespec="seconds"),
             "issuedCount": issued_count, "claimedCount": 0,
+            "targetRegionCodes": target_region_codes,
         })
 
     def _publish_coupon(self, conn, cursor, store, store_public_id, coupon_public_id, idempotency_key):
