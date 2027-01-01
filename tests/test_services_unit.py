@@ -566,7 +566,7 @@ class MerchantApiTests(unittest.TestCase):
     def test_wallet_lots_get_returns_store_scoped_balances(self):
         token = _jwt({
             "role": "dashboard_admin", "scope": ["wallet:read"],
-            "wallet_write_store_public_ids": ["store-path"], "exp": int(time.time()) + 300,
+            "wallet_read_store_public_ids": ["store-path"], "exp": int(time.time()) + 300,
         })
         created_at = datetime(2027, 1, 1, 12, 0, 0)
         expires_at = datetime(2027, 1, 31, 12, 0, 0)
@@ -593,6 +593,21 @@ class MerchantApiTests(unittest.TestCase):
         self.assertIn("wallet_credit_lots", cursor.execute.call_args_list[1].args[0])
         self.assertEqual(cursor.execute.call_args_list[1].args[1], ("store-path",))
         connection.commit.assert_called_once()
+
+    def test_wallet_lots_get_requires_read_allowlist_even_if_write_allowlist_contains_store(self):
+        token = _jwt({
+            "role": "dashboard_admin", "scope": ["wallet:read"],
+            "wallet_write_store_public_ids": ["store-path"], "exp": int(time.time()) + 300,
+        })
+        handler = _handler(
+            self.api.Handler, "/api/v1/dashboard/stores/store-path/wallet/lots",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db") as db:
+                handler.do_GET()
+        self.assertEqual(handler.responses[0][0], 403)
+        db.assert_not_called()
 
     def test_business_membership_get_uses_lifecycle_table_and_nulls_unknown_expiry(self):
         cursor = Mock(); cursor.fetchone.return_value = {
@@ -1326,6 +1341,28 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(aggregate.responses[0][0], 200)
         self.assertEqual(aggregate.responses[0][1], {"coupons": []})
         self.assertEqual(query_ro.call_count, 2)
+
+    def test_admin_login_injects_wallet_read_scope_only_for_server_allowlisted_stores(self):
+        env = self._dashboard_auth_environment()
+        env["DASHBOARD_ADMIN_WALLET_READ_STORE_PUBLIC_IDS"] = "store-public-unit"
+        handler = self._login()
+        with patch.dict(os.environ, env, clear=False):
+            handler.do_POST()
+        self.assertEqual(handler.responses[0][0], 200)
+        claims = _decode_jwt_segment(handler.responses[0][1]["accessToken"].split(".")[1])
+        self.assertIn("wallet:read", claims["scope"])
+        self.assertNotIn("wallet:write", claims["scope"])
+        self.assertEqual(claims["wallet_read_store_public_ids"], ["store-public-unit"])
+
+        env["DASHBOARD_ADMIN_WALLET_READ_STORE_PUBLIC_IDS"] = "outside-store"
+        invalid_allowlist_login = self._login()
+        with patch.dict(os.environ, env, clear=False):
+            invalid_allowlist_login.do_POST()
+        invalid_claims = _decode_jwt_segment(
+            invalid_allowlist_login.responses[0][1]["accessToken"].split(".")[1]
+        )
+        self.assertNotIn("wallet:read", invalid_claims["scope"])
+        self.assertEqual(invalid_claims["wallet_read_store_public_ids"], [])
 
     def test_admin_login_wrong_password_is_generic_and_never_queries_database(self):
         handler = self._login(password="incorrect-password")

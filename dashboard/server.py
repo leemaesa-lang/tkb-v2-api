@@ -146,6 +146,9 @@ def _dashboard_admin_write_allowlists(store_ids):
         "wallet_write_store_public_ids": _parse_optional_allowlist(
             "DASHBOARD_ADMIN_WALLET_WRITE_STORE_PUBLIC_IDS", set(store_ids)
         ),
+        "wallet_read_store_public_ids": _parse_optional_allowlist(
+            "DASHBOARD_ADMIN_WALLET_READ_STORE_PUBLIC_IDS", set(store_ids)
+        ),
     }
 
 
@@ -377,11 +380,14 @@ def _dashboard_issue_token(secret, store_ids, now=None, write_allowlists=None):
         "membership_write_store_public_ids": [],
         "membership_write_consumer_refs": [],
         "wallet_write_store_public_ids": [],
+        "wallet_read_store_public_ids": [],
     }
     scopes = ["coupon_aggregate:read"]
     if (write_allowlists["membership_write_store_public_ids"]
             or write_allowlists["membership_write_consumer_refs"]):
         scopes.append("membership:write")
+    if write_allowlists["wallet_read_store_public_ids"]:
+        scopes.append("wallet:read")
     if write_allowlists["wallet_write_store_public_ids"]:
         scopes.append("wallet:write")
     claims = {
@@ -390,6 +396,7 @@ def _dashboard_issue_token(secret, store_ids, now=None, write_allowlists=None):
         "store_public_ids": store_ids,
         "membership_write_store_public_ids": write_allowlists["membership_write_store_public_ids"],
         "membership_write_consumer_refs": write_allowlists["membership_write_consumer_refs"],
+        "wallet_read_store_public_ids": write_allowlists["wallet_read_store_public_ids"],
         "wallet_write_store_public_ids": write_allowlists["wallet_write_store_public_ids"],
         "sub": "dashboard-admin",
         "iat": issued_at,

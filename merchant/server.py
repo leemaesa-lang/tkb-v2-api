@@ -173,10 +173,17 @@ def _dashboard_actor(handler):
         scopes = scope
     else:
         scopes = []
-    stores = claims.get("wallet_write_store_public_ids")
-    if not isinstance(stores, list) or any(not isinstance(item, str) for item in stores):
-        stores = []
-    return {"scopes": set(scopes), "stores": set(stores)}
+    write_stores = claims.get("wallet_write_store_public_ids")
+    if not isinstance(write_stores, list) or any(not isinstance(item, str) for item in write_stores):
+        write_stores = []
+    read_stores = claims.get("wallet_read_store_public_ids")
+    if not isinstance(read_stores, list) or any(not isinstance(item, str) for item in read_stores):
+        read_stores = []
+    return {
+        "scopes": set(scopes),
+        "wallet_read_stores": set(read_stores),
+        "wallet_write_stores": set(write_stores),
+    }
 
 
 def _password_parts(encoded_hash):
@@ -261,8 +268,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.error(401, "UNAUTHORIZED", "인증이 필요합니다.")
             return False
+        allowed_stores = (dashboard["wallet_read_stores"] if required_scope == "wallet:read"
+                          else dashboard["wallet_write_stores"])
         if (required_scope not in dashboard["scopes"]
-                or store_public_id not in dashboard["stores"]):
+                or store_public_id not in allowed_stores):
             self.error(403, "FORBIDDEN", "해당 매장 지갑에 대한 권한이 없습니다.")
             return False
         return True
