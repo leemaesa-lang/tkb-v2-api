@@ -123,7 +123,7 @@ class Handler(BaseHTTPRequestHandler):
                 "'couponPublicId', coupon_public_id, 'storePublicId', " + _sql_text(store_public_id) + ", "
                 "'title', title, 'status', status, 'discountType', discount_type, "
                 "'discountValue', discount_value, 'expiresAt', expires_at, "
-                "'issuedCount', issued_count, 'claimedCount', claimed_count) "
+                "'issuedCount', issued_count, 'claimedCount', claimed_count, 'rulesJson', JSON_EXTRACT(rules_json, '$')) "
                 "FROM coupons WHERE merchant_ref = " + _sql_text(merchant_ref) + " "
                 "ORDER BY created_at DESC;"
             )

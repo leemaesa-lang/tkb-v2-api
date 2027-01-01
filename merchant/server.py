@@ -211,6 +211,9 @@ class Handler(BaseHTTPRequestHandler):
         return cursor.fetchone()
 
     def _coupon_dto(self, row, store_public_id):
+        rules_json = row.get("rules_json")
+        if isinstance(rules_json, str):
+            rules_json = json.loads(rules_json)
         return {
             "couponPublicId": row["coupon_public_id"],
             "storePublicId": store_public_id,
@@ -221,6 +224,7 @@ class Handler(BaseHTTPRequestHandler):
             "expiresAt": _date_value(row["expires_at"]),
             "issuedCount": row["issued_count"],
             "claimedCount": row["claimed_count"],
+            "rulesJson": rules_json,
         }
 
     def do_GET(self):
@@ -312,7 +316,7 @@ class Handler(BaseHTTPRequestHandler):
             elif resource == "coupons":
                 cursor.execute(
                     "SELECT coupon_public_id, title, status, discount_type, discount_value, expires_at, "
-                    "issued_count, claimed_count FROM coupons WHERE merchant_ref = %s ORDER BY created_at DESC",
+                    "issued_count, claimed_count, rules_json FROM coupons WHERE merchant_ref = %s ORDER BY created_at DESC",
                     (store["merchant_ref"],),
                 )
                 result = {"coupons": [self._coupon_dto(row, store_public_id)

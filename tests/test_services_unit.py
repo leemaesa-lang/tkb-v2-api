@@ -541,6 +541,18 @@ class MerchantApiTests(unittest.TestCase):
         self.assertEqual(params, ("business-unit-1",))
         connection.commit.assert_called_once()
 
+    def test_coupon_dto_exposes_rules_json_without_internal_identifiers(self):
+        handler = _handler(self.api.Handler, "/api/v1/business/stores/store-path/coupons")
+        rules = {"usageType": "VISIT_TAKEOUT", "regions": ["서울"]}
+        row = {"coupon_public_id": "coupon-1", "merchant_ref": "internal-ref", "title": "Unit",
+               "status": "DRAFT", "discount_type": "AMOUNT", "discount_value": 500,
+               "expires_at": "2027-02-01T00:00:00Z", "issued_count": 4, "claimed_count": 1,
+               "rules_json": json.dumps(rules)}
+        dto = handler._coupon_dto(row, "store-path")
+        self.assertEqual(dto["rulesJson"], rules)
+        self.assertNotIn("merchant_ref", dto)
+        self.assertNotIn("id", dto)
+
     def test_coupon_creation_uses_owned_store_mapping_not_request_merchant_ref(self):
         body = json.dumps({
             "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
@@ -706,7 +718,7 @@ class DashboardApiTests(unittest.TestCase):
             self.api.Handler, "/api/v1/dashboard/stores/store-path/coupons",
             {"Authorization": "Bearer " + token, "X-Merchant-Ref": "forged-ref"},
         )
-        coupon = {"couponPublicId": "coupon-1", "storePublicId": "store-path", "title": "Unit"}
+        coupon = {"couponPublicId": "coupon-1", "storePublicId": "store-path", "title": "Unit", "rulesJson": {"regions": ["서울"]}}
         with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
             with patch.object(self.api, "query_ro", side_effect=[[['internal-ref']], [[json.dumps(coupon)]]]) as query_ro:
                 handler.do_GET()
@@ -717,6 +729,9 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIn("store-path".encode().hex(), owner_sql)
         self.assertIn("store_ownerships", owner_sql)
         self.assertIn("internal-ref".encode().hex(), coupon_sql)
+        self.assertIn("rules_json", coupon_sql)
+        self.assertNotIn("merchant_ref", str(coupon))
+        self.assertNotIn("id", coupon)
         self.assertNotIn("forged-ref", owner_sql + coupon_sql)
         self.assertTrue(all(call.args[0].lstrip().startswith("SELECT") for call in query_ro.call_args_list))
 
