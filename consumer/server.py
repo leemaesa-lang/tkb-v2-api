@@ -207,9 +207,14 @@ class Handler(BaseHTTPRequestHandler):
         conn = db()
         try:
             cur = conn.cursor(dictionary=True)
-            cur.execute("SELECT id, title, status, created_at FROM coupons WHERE status='published' ORDER BY created_at DESC")
+            cur.execute("SELECT id, coupon_public_id, title, status, created_at FROM coupons WHERE status='published' ORDER BY created_at DESC")
             rows = cur.fetchall(); cur.close(); conn.commit()
-            self.send_json(200, {"coupons": rows})
+            coupons = [{
+                "id": row["id"], "publicId": str(row["coupon_public_id"]),
+                "title": row["title"], "status": row["status"],
+                "created_at": row["created_at"],
+            } for row in rows]
+            self.send_json(200, {"coupons": coupons})
         except Exception:
             conn.rollback(); self.send_json(500, {"error": "internal_error"})
         finally: conn.close()

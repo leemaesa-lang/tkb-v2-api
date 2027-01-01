@@ -220,6 +220,28 @@ class ConsumerApiTests(unittest.TestCase):
         handler.send_json.assert_called_once_with(200, {"ok": True})
         db.assert_not_called()
 
+    def test_authenticated_coupon_list_includes_public_id_for_claim_route(self):
+        coupon_public_id = "323e4567-e89b-12d3-a456-426614174000"
+        token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1",
+                      "exp": int(time.time()) + 300})
+        handler = _handler(self.api.Handler, "/api/v1/coupons",
+                           {"Authorization": "Bearer " + token})
+        cursor = Mock()
+        cursor.fetchall.return_value = [{
+            "id": 7, "coupon_public_id": coupon_public_id, "title": "Unit coupon",
+            "status": "published", "created_at": "2027-01-01T10:00:00",
+        }]
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, {"CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {"coupons": [{
+            "id": 7, "publicId": coupon_public_id, "title": "Unit coupon",
+            "status": "published", "created_at": "2027-01-01T10:00:00",
+        }]}))
+        self.assertIn("coupon_public_id", cursor.execute.call_args.args[0])
+        connection.commit.assert_called_once()
+
     def test_public_coupon_dto_includes_valid_target_region_codes_and_keeps_unassigned_null(self):
         row = {
             "coupon_public_id": "coupon-region-1", "title": "Gangnam", "status": "published",
@@ -313,7 +335,8 @@ class ConsumerApiTests(unittest.TestCase):
         token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
         handler = _handler(self.api.Handler, "/api/v1/coupons", {"Authorization": "Bearer " + token})
         cursor = Mock()
-        rows = [{"id": 7, "title": "unit coupon", "status": "published", "created_at": "2026-12-30"}]
+        rows = [{"id": 7, "coupon_public_id": "123e4567-e89b-12d3-a456-426614174000",
+                 "title": "unit coupon", "status": "published", "created_at": "2026-12-30"}]
         cursor.fetchall.return_value = rows
         connection = Mock()
         connection.cursor.return_value = cursor
@@ -322,7 +345,10 @@ class ConsumerApiTests(unittest.TestCase):
             with patch.object(self.api, "db", return_value=connection):
                 handler.do_GET()
 
-        handler.send_json.assert_called_once_with(200, {"coupons": rows})
+        handler.send_json.assert_called_once_with(200, {"coupons": [{
+            "id": 7, "publicId": "123e4567-e89b-12d3-a456-426614174000",
+            "title": "unit coupon", "status": "published", "created_at": "2026-12-30",
+        }]})
         self.assertIn("status='published'", cursor.execute.call_args.args[0])
         connection.commit.assert_called_once()
         connection.close.assert_called_once()
@@ -519,6 +545,54 @@ class MerchantApiTests(unittest.TestCase):
             401, {"code": "UNAUTHORIZED", "message": "인증이 필요합니다."}
         )
         db.assert_not_called()
+
+    def test_wallet_lots_get_requires_wallet_read_scope(self):
+        token = _jwt({
+            "role": "dashboard_admin", "scope": ["wallet:write"],
+            "wallet_write_store_public_ids": ["store-path"], "exp": int(time.time()) + 300,
+        })
+        handler = _handler(
+            self.api.Handler, "/api/v1/dashboard/stores/store-path/wallet/lots",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db") as db:
+                handler.do_GET()
+        self.assertEqual(handler.responses[0], (
+            403, {"code": "FORBIDDEN", "message": "해당 매장 지갑에 대한 권한이 없습니다."}
+        ))
+        db.assert_not_called()
+
+    def test_wallet_lots_get_returns_store_scoped_balances(self):
+        token = _jwt({
+            "role": "dashboard_admin", "scope": ["wallet:read"],
+            "wallet_write_store_public_ids": ["store-path"], "exp": int(time.time()) + 300,
+        })
+        created_at = datetime(2027, 1, 1, 12, 0, 0)
+        expires_at = datetime(2027, 1, 31, 12, 0, 0)
+        lot_uuid = "323e4567-e89b-12d3-a456-426614174000"
+        cursor = Mock()
+        cursor.fetchone.return_value = {"store_public_id": "store-path"}
+        cursor.fetchall.return_value = [{
+            "lot_uuid": lot_uuid, "amount_won": 2500, "remaining_won": 1000,
+            "expires_at": expires_at, "clawback_at": None, "created_at": created_at,
+        }]
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/dashboard/stores/store-path/wallet/lots",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {"storePublicId": "store-path", "lots": [{
+            "lotUUID": lot_uuid, "amountWon": 2500, "remainingWon": 1000,
+            "expiresAt": "2027-01-31T12:00:00", "clawbackAt": None,
+            "createdAt": "2027-01-01T12:00:00",
+        }]}))
+        self.assertIn("wallet_credit_lots", cursor.execute.call_args_list[1].args[0])
+        self.assertEqual(cursor.execute.call_args_list[1].args[1], ("store-path",))
+        connection.commit.assert_called_once()
 
     def test_business_membership_get_uses_lifecycle_table_and_nulls_unknown_expiry(self):
         cursor = Mock(); cursor.fetchone.return_value = {
@@ -780,10 +854,13 @@ class MerchantApiTests(unittest.TestCase):
             {"Authorization": "Bearer " + token})
         with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
             with patch.object(self.api, "db", return_value=connection): handler.do_POST()
-        self.assertEqual(handler.responses[0], (200, {"results": [{
-            "lotUUID": lot_uuid, "amountWon": 800, "clawbackAt": "2027-02-01T12:00:00",
-            "status": "clawed_back",
-        }]}))
+        self.assertEqual(handler.responses[0], (200, {
+            "results": [{
+                "lotUUID": lot_uuid, "amountWon": 800, "clawbackAt": "2027-02-01T12:00:00",
+                "status": "clawed_back",
+            }],
+            "processedLotCount": 1, "reclaimedTotalWon": 800,
+        }))
         ledger_sql, ledger_params = next(call.args for call in cursor.execute.call_args_list
                                          if "INSERT INTO wallet_deposits" in call.args[0])
         self.assertEqual(ledger_params[2:7], (-800, 1200, "auto-clawback:" + lot_uuid,

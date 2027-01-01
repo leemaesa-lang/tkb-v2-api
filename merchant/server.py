@@ -252,7 +252,7 @@ class Handler(BaseHTTPRequestHandler):
             self.error(401, "UNAUTHORIZED", "인증이 필요합니다.")
         return None
 
-    def _dashboard_authorized(self, store_public_id):
+    def _dashboard_authorized(self, store_public_id, required_scope="wallet:write"):
         try:
             dashboard = _dashboard_actor(self)
         except RuntimeError:
@@ -261,7 +261,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self.error(401, "UNAUTHORIZED", "인증이 필요합니다.")
             return False
-        if ("wallet:write" not in dashboard["scopes"]
+        if (required_scope not in dashboard["scopes"]
                 or store_public_id not in dashboard["stores"]):
             self.error(403, "FORBIDDEN", "해당 매장 지갑에 대한 권한이 없습니다.")
             return False
@@ -548,6 +548,49 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/health":
             return self.send_json(200, {"ok": True})
+        wallet_lots_match = re.fullmatch(
+            r"/api/v1/dashboard/stores/([^/]+)/wallet/lots", path
+        )
+        if wallet_lots_match:
+            store_public_id = wallet_lots_match.group(1)
+            if not self._dashboard_authorized(store_public_id, required_scope="wallet:read"):
+                return
+            conn = None
+            try:
+                conn = db()
+                cursor = conn.cursor(dictionary=True)
+                cursor.execute(
+                    "SELECT store_public_id FROM store_ownerships "
+                    "WHERE store_public_id = %s LIMIT 1",
+                    (store_public_id,),
+                )
+                if not cursor.fetchone():
+                    conn.rollback()
+                    return self.error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
+                cursor.execute(
+                    "SELECT lot_uuid, amount_won, remaining_won, expires_at, clawback_at, created_at "
+                    "FROM wallet_credit_lots WHERE store_public_id = %s "
+                    "ORDER BY expires_at, lot_uuid",
+                    (store_public_id,),
+                )
+                lots = [{
+                    "lotUUID": str(row["lot_uuid"]),
+                    "amountWon": int(row["amount_won"]),
+                    "remainingWon": int(row["remaining_won"]),
+                    "expiresAt": _date_value(row["expires_at"]),
+                    "clawbackAt": _date_value(row["clawback_at"]),
+                    "createdAt": _date_value(row["created_at"]),
+                } for row in cursor.fetchall()]
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, {"storePublicId": store_public_id, "lots": lots})
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.error(503, "SERVICE_UNAVAILABLE", "크레딧 lot 정보를 불러올 수 없습니다.")
+            finally:
+                if conn:
+                    conn.close()
         if path == "/api/v1/business/membership":
             account_id = self._actor()
             if account_id is None:
@@ -853,7 +896,14 @@ class Handler(BaseHTTPRequestHandler):
                         return self.error(error[0], error[1], error[2])
                     results.append(result)
                 conn.commit()
-                return self.send_json(200, {"results": results})
+                return self.send_json(200, {
+                    "results": results,
+                    "processedLotCount": len(results),
+                    "reclaimedTotalWon": sum(
+                        int(result.get("amountWon", 0))
+                        for result in results if result.get("status") == "clawed_back"
+                    ),
+                })
             except Exception:
                 if conn:
                     conn.rollback()
