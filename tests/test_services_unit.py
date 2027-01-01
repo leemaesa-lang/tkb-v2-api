@@ -279,123 +279,286 @@ class MerchantApiTests(unittest.TestCase):
             env_path="/opt/tkb-v2/merchant/.env",
         )
 
+    def _token(self, **claims):
+        return _jwt({"role": "business", "sub": "business-unit-1",
+                     "exp": int(time.time()) + 300, **claims})
+
+    def _conn(self, cursor):
+        connection = Mock()
+        connection.cursor.return_value = cursor
+        return connection
+
     def test_health(self):
         handler = _handler(self.api.Handler, "/health")
         handler.do_GET()
         handler.send_json.assert_called_once_with(200, {"ok": True})
 
-    def test_coupon_list_requires_merchant_reference(self):
-        handler = _handler(self.api.Handler, "/api/coupons")
-        with patch.object(self.api, "run_sql") as run_sql:
+    def test_business_jwt_requires_business_role_subject_and_hs256_signature(self):
+        token = self._token()
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            self.assertEqual(self.api.actor(_handler(
+                self.api.Handler, "/", {"Authorization": "Bearer " + token}
+            )), "business-unit-1")
+            for bad_claims in (
+                {"role": "consumer", "sub": "business-unit-1", "exp": int(time.time()) + 300},
+                {"role": "business", "sub": "business-unit-1", "exp": int(time.time()) - 1},
+            ):
+                with self.assertRaises(ValueError):
+                    self.api.actor(_handler(
+                        self.api.Handler, "/", {"Authorization": "Bearer " + _jwt(bad_claims)}
+                    ))
+
+    def test_stores_requires_bearer_before_database_access(self):
+        handler = _handler(self.api.Handler, "/api/v1/business/stores")
+        with patch.object(self.api, "db") as db:
             handler.do_GET()
-        handler.send_json.assert_called_once_with(401, {"error": "merchant_ref_required"})
-        run_sql.assert_not_called()
-
-    def test_create_coupon_starts_in_draft_and_reads_last_insert_id(self):
-        body = json.dumps({"title": "unit coupon"}).encode("utf-8")
-        handler = _handler(
-            self.api.Handler,
-            "/api/coupons",
-            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": str(len(body))},
-            body,
+        handler.send_json.assert_called_once_with(
+            401, {"code": "UNAUTHORIZED", "message": "인증이 필요합니다."}
         )
-        with patch.object(self.api, "run_sql", return_value=["23"]) as run_sql:
-            handler.do_POST()
+        db.assert_not_called()
 
-        handler.send_json.assert_called_once_with(201, {"id": 23, "status": "draft"})
-        sql = run_sql.call_args.args[0]
-        self.assertIn("INSERT INTO coupons", sql)
-        self.assertIn("'draft'", sql)
-        self.assertIn("SELECT LAST_INSERT_ID()", sql)
-        self.assertEqual(run_sql.call_count, 1)
+    def test_legacy_merchant_reference_routes_are_disabled(self):
+        for method, path in (("GET", "/api/coupons"), ("POST", "/api/coupons/23/publish"),
+                             ("POST", "/api/merchant/coupon-claims/42/redeem")):
+            handler = _handler(self.api.Handler, path, {"X-Merchant-Ref": "spoofed-store"})
+            with patch.object(self.api, "db") as db:
+                getattr(handler, "do_" + method)()
+            self.assertEqual(handler.responses[0], (404, {"error": "not_found"}))
+            db.assert_not_called()
 
-    def test_redeem_uses_row_count_and_reports_success(self):
+    def test_path_store_ownership_is_checked_against_jwt_subject(self):
+        cursor = Mock()
+        cursor.fetchone.return_value = None
+        connection = self._conn(cursor)
         handler = _handler(
-            self.api.Handler,
-            "/api/merchant/coupon-claims/42/redeem",
-            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons",
+            {"Authorization": "Bearer " + self._token(), "X-Merchant-Ref": "attacker-ref"},
         )
-        with patch.object(self.api, "run_sql", return_value=["1"]) as run_sql:
-            handler.do_POST()
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_GET()
+        handler.send_json.assert_called_once_with(
+            404, {"code": "NOT_FOUND", "message": "매장을 찾을 수 없습니다."}
+        )
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("FROM store_ownerships", sql)
+        self.assertIn("business_accounts", sql)
+        self.assertEqual(params, ("business-unit-1", "store-path"))
+        self.assertNotIn("attacker-ref", sql + repr(params))
+        connection.rollback.assert_called_once()
 
-        handler.send_json.assert_called_once_with(200, {"updated": True})
-        sql = run_sql.call_args.args[0]
-        self.assertIn("UPDATE coupon_claims", sql)
-        self.assertIn("SELECT ROW_COUNT()", sql)
-        self.assertEqual(run_sql.call_count, 1)
-
-    def test_publish_transitions_owned_draft_to_published(self):
+    def test_publish_requires_idempotency_key_after_ownership_check(self):
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "store_public_id": "store-path", "merchant_ref": "internal-ref",
+        }
+        connection = self._conn(cursor)
         handler = _handler(
-            self.api.Handler,
-            "/api/coupons/23/publish",
-            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons/coupon-path/publish",
+            {"Authorization": "Bearer " + self._token()},
         )
-        with patch.object(self.api, "run_sql", side_effect=[["draft"], ["1"]]) as run_sql:
-            handler.do_POST()
-        handler.send_json.assert_called_once_with(200, {"status": "published"})
-        self.assertEqual(run_sql.call_count, 2)
-        self.assertIn("id = 23", run_sql.call_args_list[0].args[0])
-        self.assertIn("merchant_ref", run_sql.call_args_list[0].args[0])
-        update_sql = run_sql.call_args_list[1].args[0]
-        self.assertIn("status='draft'", update_sql)
-        self.assertIn("SELECT ROW_COUNT()", update_sql)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        handler.send_json.assert_called_once_with(
+            400, {"code": "IDEMPOTENCY_KEY_REQUIRED", "message": "Idempotency-Key 헤더가 필요합니다."}
+        )
+        self.assertEqual(cursor.execute.call_count, 1)
+        connection.rollback.assert_called_once()
 
-    def test_publish_requires_header_identity_not_body_value(self):
-        body = json.dumps({"merchant_ref": "merchant-unit-1"}).encode("utf-8")
+    def test_publish_atomically_charges_issued_quantity_to_wallet_ledger(self):
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"},
+            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft", "issued_count": 2},
+            None,
+            {"available_balance_won": 5000},
+        ]
+        cursor.rowcount = 1
+        connection = self._conn(cursor)
         handler = _handler(
-            self.api.Handler,
-            "/api/coupons/23/publish",
-            {"Content-Length": str(len(body))},
-            body,
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons/coupon-path/publish",
+            {"Authorization": "Bearer " + self._token(), "Idempotency-Key": "unit-key-1"},
         )
-        with patch.object(self.api, "run_sql") as run_sql:
-            handler.do_POST()
-        handler.send_json.assert_called_once_with(401, {"error": "merchant_ref_required"})
-        run_sql.assert_not_called()
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        handler.send_json.assert_called_once_with(
+            200, {"couponPublicId": "coupon-path", "status": "published"}
+        )
+        self.assertEqual(cursor.execute.call_count, 6)
+        self.assertIn("FOR UPDATE", cursor.execute.call_args_list[0].args[0])
+        self.assertIn("FOR UPDATE", cursor.execute.call_args_list[1].args[0])
+        self.assertIn("UPDATE coupons", cursor.execute.call_args_list[4].args[0])
+        ledger_sql, ledger_params = cursor.execute.call_args_list[5].args
+        self.assertIn("INSERT INTO wallet_deposits", ledger_sql)
+        self.assertEqual(ledger_params[2:6], (-2000, 3000, "coupon-path", "unit-key-1"))
+        connection.commit.assert_called_once()
+        connection.rollback.assert_not_called()
 
-    def test_publish_hides_coupon_owned_by_another_merchant(self):
+    def test_publish_insufficient_balance_rolls_back_without_ledger_insert(self):
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"},
+            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft", "issued_count": 2},
+            None,
+            {"available_balance_won": 1999},
+        ]
+        connection = self._conn(cursor)
         handler = _handler(
-            self.api.Handler,
-            "/api/coupons/23/publish",
-            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons/coupon-path/publish",
+            {"Authorization": "Bearer " + self._token(), "Idempotency-Key": "unit-key-2"},
         )
-        with patch.object(self.api, "run_sql", return_value=[]) as run_sql:
-            handler.do_POST()
-        handler.send_json.assert_called_once_with(404, {"error": "not_found"})
-        run_sql.assert_called_once()
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        handler.send_json.assert_called_once_with(
+            402, {"code": "INSUFFICIENT_WALLET_BALANCE", "message": "예치금 잔액이 부족합니다."}
+        )
+        self.assertFalse(any("INSERT INTO wallet_deposits" in call.args[0]
+                             for call in cursor.execute.call_args_list))
+        connection.rollback.assert_called_once()
+        connection.commit.assert_not_called()
 
-    def test_publish_is_idempotent_for_already_published_coupon(self):
+    def test_refresh_rotates_the_stored_hash_and_returns_a_new_token_pair(self):
+        body = json.dumps({"refreshToken": "old-refresh-token"}).encode()
+        cursor = Mock()
+        cursor.fetchone.return_value = {"business_account_id": "business-unit-1"}
+        connection = self._conn(cursor)
         handler = _handler(
-            self.api.Handler,
-            "/api/coupons/23/publish",
-            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+            self.api.Handler, "/api/v1/business/auth/refresh",
+            {"Content-Length": str(len(body))}, body,
         )
-        with patch.object(self.api, "run_sql", return_value=["published"]) as run_sql:
-            handler.do_POST()
-        handler.send_json.assert_called_once_with(200, {"status": "published"})
-        run_sql.assert_called_once()
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        response = handler.responses[0][1]
+        self.assertEqual(handler.responses[0][0], 200)
+        self.assertNotEqual(response["refreshToken"], "old-refresh-token")
+        update_sql, update_args = cursor.execute.call_args_list[1].args
+        self.assertIn("refresh_token_hash", update_sql)
+        self.assertEqual(update_args[0], self.api._refresh_hash(response["refreshToken"]))
+        self.assertNotIn("old-refresh-token", repr(update_args))
+        connection.commit.assert_called_once()
 
-    def test_publish_rejects_closed_coupon(self):
+    def test_logout_revokes_only_the_authenticated_accounts_refresh_token(self):
+        cursor = Mock()
+        connection = self._conn(cursor)
         handler = _handler(
-            self.api.Handler,
-            "/api/coupons/23/publish",
-            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+            self.api.Handler, "/api/v1/business/auth/logout",
+            {"Authorization": "Bearer " + self._token()},
         )
-        with patch.object(self.api, "run_sql", return_value=["closed"]) as run_sql:
-            handler.do_POST()
-        handler.send_json.assert_called_once_with(409, {"error": "invalid_status"})
-        run_sql.assert_called_once()
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        handler.send_json.assert_called_once_with(200, {"status": "logged_out"})
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("refresh_token_hash = NULL", sql)
+        self.assertEqual(params, ("business-unit-1",))
+        connection.commit.assert_called_once()
 
-    def test_publish_race_rechecks_final_state(self):
+    def test_coupon_creation_uses_owned_store_mapping_not_request_merchant_ref(self):
+        body = json.dumps({
+            "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
+            "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
+            "rulesJson": {"minimumPurchase": 1000}, "merchant_ref": "attacker-ref",
+        }).encode()
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "store_public_id": "store-path", "merchant_ref": "verified-internal-ref",
+            "store_name": "Unit", "industry": None, "phone": None, "status": "ACTIVE",
+        }
+        connection = self._conn(cursor)
         handler = _handler(
-            self.api.Handler,
-            "/api/coupons/23/publish",
-            {"X-Merchant-Ref": "merchant-unit-1", "Content-Length": "0"},
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body)),
+             "X-Merchant-Ref": "attacker-header"}, body,
         )
-        with patch.object(self.api, "run_sql", side_effect=[["draft"], ["0"], ["published"]]) as run_sql:
-            handler.do_POST()
-        handler.send_json.assert_called_once_with(200, {"status": "published"})
-        self.assertEqual(run_sql.call_count, 3)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        status, response = handler.responses[0]
+        self.assertEqual(status, 201)
+        self.assertEqual(response["storePublicId"], "store-path")
+        self.assertEqual(response["status"], "draft")
+        insert_sql, insert_params = cursor.execute.call_args_list[1].args
+        self.assertIn("INSERT INTO coupons", insert_sql)
+        self.assertEqual(insert_params[1], "verified-internal-ref")
+        self.assertNotIn("attacker-ref", repr(insert_params))
+        self.assertNotIn("attacker-header", repr(insert_params))
+        connection.commit.assert_called_once()
+
+    def test_wallet_ledger_returns_documented_six_field_rows_for_owned_store(self):
+        cursor = Mock()
+        cursor.fetchone.return_value = {"store_public_id": "store-path", "merchant_ref": "verified-ref"}
+        cursor.fetchall.return_value = [{
+            "entry_public_id": "entry-1", "entry_type": "COUPON_AD_DEDUCTION",
+            "amount_won": -1000, "balance_after_won": 3000,
+            "memo": "coupon ad", "occurred_at": "2027-01-01 10:00:00",
+        }]
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/ledger",
+            {"Authorization": "Bearer " + self._token()},
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, [{
+            "entryPublicId": "entry-1", "kind": "DEPOSIT_DEDUCTION", "amount": -1000,
+            "balanceAfter": 3000, "memo": "coupon ad", "occurredAt": "2027-01-01 10:00:00",
+        }]))
+        ledger_sql, ledger_params = cursor.execute.call_args_list[1].args
+        self.assertIn("FROM wallet_deposits", ledger_sql)
+        self.assertEqual(ledger_params, ("store-path",))
+        connection.commit.assert_called_once()
+
+    def test_login_verifies_consumer_format_pbkdf2_and_returns_business_token_pair(self):
+        password = "unit-business-password"
+        body = json.dumps({"email": "owner@example.test", "password": password}).encode()
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "business_account_id": "business-unit-1", "password_hash": _password_hash(password),
+        }
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/auth/login",
+            {"Content-Length": str(len(body))}, body,
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        response = handler.responses[0][1]
+        self.assertEqual(handler.responses[0][0], 200)
+        self.assertEqual(response["expiresInSeconds"], 3600)
+        self.assertTrue(response["refreshToken"])
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            self.assertEqual(self.api.actor(_handler(
+                self.api.Handler, "/", {"Authorization": "Bearer " + response["accessToken"]}
+            )), "business-unit-1")
+        update_sql, update_args = cursor.execute.call_args_list[1].args
+        self.assertIn("refresh_token_hash", update_sql)
+        self.assertEqual(update_args[0], self.api._refresh_hash(response["refreshToken"]))
+        self.assertNotIn(response["refreshToken"], repr(update_args))
+        connection.commit.assert_called_once()
+
+    def test_withdrawal_records_pending_settlement_without_deleting_account(self):
+        cursor = Mock()
+        cursor.fetchone.side_effect = [{"business_account_id": "business-unit-1"}, None]
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/account/withdraw",
+            {"Authorization": "Bearer " + self._token()},
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        handler.send_json.assert_called_once_with(202, {"status": "PENDING_SETTLEMENT"})
+        sqls = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertTrue(any("INSERT INTO account_withdrawals" in sql for sql in sqls))
+        self.assertTrue(any("WITHDRAWAL_PENDING" in sql for sql in sqls))
+        self.assertFalse(any("DELETE" in sql.upper() for sql in sqls))
+        connection.commit.assert_called_once()
 
 
 class DashboardApiTests(unittest.TestCase):
@@ -411,7 +574,6 @@ class DashboardApiTests(unittest.TestCase):
         handler = _handler(self.api.Handler, "/health")
         with patch.object(self.api, "query_ro", return_value=[["17"]]) as query_ro:
             handler.do_GET()
-
         handler._send.assert_called_once_with(
             200, {"ok": True, "service": "dashboard-v2", "region_active": 17}
         )
@@ -422,7 +584,6 @@ class DashboardApiTests(unittest.TestCase):
         rows = [["1100000000", "서울특별시", "", ""]]
         with patch.object(self.api, "query_ro", return_value=rows) as query_ro:
             handler.do_GET()
-
         handler._send.assert_called_once_with(
             200,
             [{"region_code": "1100000000", "sido_name": "서울특별시", "sigungu_name": "", "dong_name": ""}],
@@ -430,6 +591,49 @@ class DashboardApiTests(unittest.TestCase):
         query = query_ro.call_args.args[0]
         self.assertIn("WHERE is_active = 1", query)
         self.assertIn("LIMIT 200", query)
+
+    def test_dashboard_coupon_route_rejects_missing_bearer_without_database_call(self):
+        handler = _handler(self.api.Handler, "/api/v1/dashboard/stores/store-path/coupons")
+        with patch.object(self.api, "query_ro") as query_ro:
+            handler.do_GET()
+        handler._send.assert_called_once_with(
+            401, {"code": "UNAUTHORIZED", "message": "인증이 필요합니다."}
+        )
+        query_ro.assert_not_called()
+
+    def test_dashboard_coupon_route_checks_owner_then_returns_read_only_coupons(self):
+        token = _jwt({"role": "business", "sub": "business-unit-1", "exp": int(time.time()) + 300})
+        handler = _handler(
+            self.api.Handler, "/api/v1/dashboard/stores/store-path/coupons",
+            {"Authorization": "Bearer " + token, "X-Merchant-Ref": "forged-ref"},
+        )
+        coupon = {"couponPublicId": "coupon-1", "storePublicId": "store-path", "title": "Unit"}
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro", side_effect=[[['internal-ref']], [[json.dumps(coupon)]]]) as query_ro:
+                handler.do_GET()
+        handler._send.assert_called_once_with(200, {"coupons": [coupon]})
+        owner_sql = query_ro.call_args_list[0].args[0]
+        coupon_sql = query_ro.call_args_list[1].args[0]
+        self.assertIn("business-unit-1".encode().hex(), owner_sql)
+        self.assertIn("store-path".encode().hex(), owner_sql)
+        self.assertIn("store_ownerships", owner_sql)
+        self.assertIn("internal-ref".encode().hex(), coupon_sql)
+        self.assertNotIn("forged-ref", owner_sql + coupon_sql)
+        self.assertTrue(all(call.args[0].lstrip().startswith("SELECT") for call in query_ro.call_args_list))
+
+    def test_dashboard_route_hides_store_not_owned_by_jwt_subject(self):
+        token = _jwt({"role": "business", "sub": "business-unit-1", "exp": int(time.time()) + 300})
+        handler = _handler(
+            self.api.Handler, "/api/v1/dashboard/stores/store-path/coupons",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro", return_value=[]) as query_ro:
+                handler.do_GET()
+        handler._send.assert_called_once_with(
+            404, {"code": "NOT_FOUND", "message": "매장을 찾을 수 없습니다."}
+        )
+        query_ro.assert_called_once()
 
     def test_unknown_route_returns_not_found_without_query(self):
         handler = _handler(self.api.Handler, "/api/unknown")
