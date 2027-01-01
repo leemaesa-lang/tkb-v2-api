@@ -6,6 +6,16 @@ import mysql.connector
 
 PORT = int(os.getenv("APP_PORT", "5101"))
 
+COUPON_CATEGORY_SUBS = {
+    "food": {"한식", "중식", "일식", "양식", "고기", "치킨", "피자", "분식", "주점", "반찬", "기타"},
+    "cafe": {"카페", "베이커리", "디저트", "떡집", "아이스크림·빙수", "음료", "기타"},
+    "golf": {"스크린골프", "골프연습장", "골프레슨", "골프장 부킹", "기타"},
+    "exercise": {"헬스/PT", "필라테스", "요가", "테니스", "수영", "크로스핏·복싱", "개인 레슨", "기타"},
+    "beauty": {"미용실", "네일", "피부관리실", "마사지", "속눈썹", "왁싱", "바버샵", "기타"},
+    "life": {"세탁소", "빨래방", "옷수선", "청소", "반려동물", "안경", "학원", "세차", "카센터·정비", "인테리어·열쇠", "기타"},
+    "hospital": {"피부과", "성형외과", "치과", "안과", "정형외과", "내과", "한의원", "동네 약국", "이비인후과", "산부인과", "소아과", "동물병원", "기타"},
+}
+
 def db():
     return mysql.connector.connect(
         host=os.environ["DB_HOST"], port=int(os.getenv("DB_PORT", "3306")),
@@ -46,6 +56,12 @@ def public_coupon_dto(row):
                 or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{10}", code) for code in region_codes)
                 or len(set(region_codes)) != len(region_codes)):
             raise ValueError("invalid target region codes")
+    category_id = sub_category = None
+    if isinstance(rules, dict):
+        candidate_category = rules.get("categoryId")
+        candidate_sub = rules.get("subCategory")
+        if candidate_category in COUPON_CATEGORY_SUBS and candidate_sub in COUPON_CATEGORY_SUBS[candidate_category]:
+            category_id, sub_category = candidate_category, candidate_sub
     return {
         "id": str(row["coupon_public_id"]), "title": row["title"],
         "status": row["status"], "image_url": None, "video_url": None,
@@ -54,6 +70,7 @@ def public_coupon_dto(row):
         "issued_count": row.get("issued_count"), "claimed_count": row.get("claimed_count"),
         "store_name": row.get("store_name"), "rules": rules,
         "region_codes": region_codes,
+        "address": row.get("address"), "category_id": category_id, "sub_category": sub_category,
     }
 
 class Handler(BaseHTTPRequestHandler):
@@ -128,9 +145,12 @@ class Handler(BaseHTTPRequestHandler):
                 projection = (
                     "SELECT c.coupon_public_id, c.title, c.status, c.discount_type, c.discount_value, "
                     "c.expires_at, c.issued_count, c.claimed_count, c.rules_json, c.target_region_codes, "
-                    "(SELECT MAX(so.store_name) FROM store_ownerships so "
-                    "WHERE so.merchant_ref=c.merchant_ref AND so.status='ACTIVE') AS store_name "
-                    "FROM coupons c WHERE c.status='published'"
+                    "so.store_name AS store_name, "
+                    "NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(so.road_address), ''), "
+                    "NULLIF(TRIM(so.detail_address), ''))), '') AS address "
+                    "FROM coupons c LEFT JOIN store_ownerships so "
+                    "ON so.store_public_id=c.store_public_id AND so.status='ACTIVE' "
+                    "WHERE c.status='published'"
                 )
                 if detail:
                     cur.execute(projection + " AND c.coupon_public_id=%s LIMIT 1", (detail.group(1),))

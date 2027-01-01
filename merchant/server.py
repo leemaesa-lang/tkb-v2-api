@@ -404,7 +404,12 @@ class Handler(BaseHTTPRequestHandler):
     def _owned_store(self, cursor, account_id, store_public_id, *, lock=False):
         suffix = " FOR UPDATE" if lock else ""
         cursor.execute(
-            "SELECT so.store_public_id, so.merchant_ref, so.store_name, so.industry, so.phone, so.status "
+            "SELECT so.store_public_id, so.business_account_id, so.merchant_ref, so.store_name, so.industry, so.phone, so.status, "
+            "so.road_address, so.detail_address, so.postal_code, so.province, so.district, "
+            "so.administrative_district, so.administrative_code, so.latitude, so.longitude, "
+            "so.location_confirmed, so.extra_address, so.business_type, so.business_kind, "
+            "so.representative, so.business_number, so.referrer_number, so.owner_phone, so.photo_count, "
+            "so.operating, so.coupon_publish_on, so.coupon_exposure_on "
             "FROM store_ownerships AS so "
             "JOIN business_accounts AS ba ON ba.business_account_id = so.business_account_id "
             "WHERE so.business_account_id = %s AND so.store_public_id = %s "
@@ -412,6 +417,111 @@ class Handler(BaseHTTPRequestHandler):
             (account_id, store_public_id),
         )
         return cursor.fetchone()
+
+    def _store_profile_dto(self, row):
+        return {
+            "storePublicId": row["store_public_id"], "name": row["store_name"],
+            "industry": row.get("industry") or "", "phone": row.get("phone") or "",
+            "roadAddress": row.get("road_address") or "", "detailAddress": row.get("detail_address") or "",
+            "postalCode": row.get("postal_code"), "province": row.get("province"),
+            "district": row.get("district"), "administrativeDistrict": row.get("administrative_district"),
+            "region": " ".join(part for part in (row.get("province"), row.get("district"), row.get("administrative_district")) if part),
+            "administrativeCode": row.get("administrative_code"),
+            "latitude": float(row["latitude"]) if row.get("latitude") is not None else None,
+            "longitude": float(row["longitude"]) if row.get("longitude") is not None else None,
+            "locationConfirmed": bool(row.get("location_confirmed")),
+            "extraAddress": row.get("extra_address"), "businessType": row.get("business_type"),
+            "businessKind": row.get("business_kind") or row.get("industry") or "",
+            "representative": row.get("representative") or "", "bizNumber": row.get("business_number") or "",
+            "referrerNumber": row.get("referrer_number") or "", "ownerPhone": row.get("owner_phone") or "",
+            "photoCount": int(row.get("photo_count") or 0), "operating": bool(row.get("operating")),
+            "couponPublishOn": bool(row.get("coupon_publish_on")),
+            "couponExposureOn": bool(row.get("coupon_exposure_on")), "certStatus": "UNVERIFIED",
+        }
+
+    def _update_store_profile(self, conn, cursor, store, store_public_id, body):
+        if "storePublicId" in body or "merchant_ref" in body:
+            conn.rollback()
+            return self.error(400, "INVALID_REQUEST", "매장 식별 정보는 변경할 수 없습니다.")
+        string_fields = {
+            "name": ("store_name", 191), "industry": ("industry", 120), "phone": ("phone", 32),
+            "roadAddress": ("road_address", 500), "detailAddress": ("detail_address", 300),
+            "postalCode": ("postal_code", 20), "province": ("province", 80),
+            "district": ("district", 120), "administrativeDistrict": ("administrative_district", 120),
+            "administrativeCode": ("administrative_code", 10), "extraAddress": ("extra_address", 300),
+            "businessType": ("business_type", 120), "businessKind": ("business_kind", 120),
+            "representative": ("representative", 120), "bizNumber": ("business_number", 20),
+            "referrerNumber": ("referrer_number", 120), "ownerPhone": ("owner_phone", 32),
+        }
+        updates, values = [], []
+        for key, (column, limit) in string_fields.items():
+            if key not in body:
+                continue
+            value = body[key]
+            if value is not None and (not isinstance(value, str) or len(value.strip()) > limit):
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "매장 정보를 확인해 주세요.")
+            if key == "administrativeCode" and value is not None and not re.fullmatch(r"[0-9]{10}", value.strip()):
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "행정동 코드를 확인해 주세요.")
+            updates.append(column + " = %s")
+            values.append(value.strip() if isinstance(value, str) else None)
+        for key, low, high in (("latitude", -90, 90), ("longitude", -180, 180)):
+            if key not in body:
+                continue
+            value = body[key]
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                      or not low <= value <= high):
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "매장 좌표를 확인해 주세요.")
+            updates.append(key + " = %s")
+            values.append(value)
+        if "locationConfirmed" in body:
+            value = body["locationConfirmed"]
+            if not isinstance(value, bool):
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "매장 위치 확인 상태를 확인해 주세요.")
+            updates.append("location_confirmed = %s")
+            values.append(1 if value else 0)
+        for key, column in (("operating", "operating"), ("couponPublishOn", "coupon_publish_on"),
+                            ("couponExposureOn", "coupon_exposure_on")):
+            if key in body:
+                value = body[key]
+                if not isinstance(value, bool):
+                    conn.rollback()
+                    return self.error(400, "INVALID_REQUEST", "매장 설정을 확인해 주세요.")
+                updates.append(column + " = %s")
+                values.append(1 if value else 0)
+        if "photoCount" in body:
+            value = body["photoCount"]
+            if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 1000:
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "매장 사진 수를 확인해 주세요.")
+            updates.append("photo_count = %s")
+            values.append(value)
+        if updates:
+            cursor.execute(
+                "UPDATE store_ownerships SET " + ", ".join(updates) +
+                " WHERE store_public_id = %s AND business_account_id = %s AND status = 'ACTIVE'",
+                (*values, store_public_id, store["business_account_id"]),
+            )
+        cursor.execute(
+            "SELECT so.store_public_id, so.merchant_ref, so.store_name, so.industry, so.phone, so.status, "
+            "so.road_address, so.detail_address, so.postal_code, so.province, so.district, "
+            "so.administrative_district, so.administrative_code, so.latitude, so.longitude, "
+            "so.location_confirmed, so.extra_address, so.business_type, so.business_kind, "
+            "so.representative, so.business_number, so.referrer_number, so.owner_phone, so.photo_count, "
+            "so.operating, so.coupon_publish_on, so.coupon_exposure_on "
+            "FROM store_ownerships so WHERE so.store_public_id = %s AND so.business_account_id = %s "
+            "AND so.status = 'ACTIVE' FOR UPDATE",
+            (store_public_id, store["business_account_id"]),
+        )
+        updated = cursor.fetchone()
+        if not updated:
+            conn.rollback()
+            return self.error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
+        conn.commit()
+        return self.send_json(200, self._store_profile_dto(updated))
 
     def _coupon_dto(self, row, store_public_id):
         rules_json = row.get("rules_json")
@@ -467,6 +577,29 @@ class Handler(BaseHTTPRequestHandler):
                 if conn:
                     conn.rollback()
                 return self.error(503, "SERVICE_UNAVAILABLE", "멤버십 정보를 불러올 수 없습니다.")
+            finally:
+                if conn:
+                    conn.close()
+        profile_match = re.fullmatch(r"/api/v1/business/stores/([^/]+)/profile", path)
+        if profile_match:
+            account_id = self._actor()
+            if account_id is None:
+                return
+            conn = None
+            try:
+                conn = db()
+                cursor = conn.cursor(dictionary=True)
+                store = self._owned_store(cursor, account_id, profile_match.group(1))
+                if not store:
+                    conn.rollback()
+                    return self.error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, self._store_profile_dto(store))
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.error(503, "SERVICE_UNAVAILABLE", "매장 설정을 불러올 수 없습니다.")
             finally:
                 if conn:
                     conn.close()
@@ -529,8 +662,8 @@ class Handler(BaseHTTPRequestHandler):
             if resource == "claims":
                 coupon_public_id = claims_match.group(2)
                 cursor.execute(
-                    "SELECT id FROM coupons WHERE merchant_ref = %s AND coupon_public_id = %s",
-                    (store["merchant_ref"], coupon_public_id),
+                    "SELECT id FROM coupons WHERE store_public_id = %s AND coupon_public_id = %s",
+                    (store_public_id, coupon_public_id),
                 )
                 coupon = cursor.fetchone()
                 if not coupon:
@@ -556,8 +689,8 @@ class Handler(BaseHTTPRequestHandler):
             elif resource == "coupons":
                 cursor.execute(
                     "SELECT coupon_public_id, title, status, discount_type, discount_value, expires_at, "
-                    "issued_count, claimed_count, rules_json, target_region_codes FROM coupons WHERE merchant_ref = %s ORDER BY created_at DESC",
-                    (store["merchant_ref"],),
+                    "issued_count, claimed_count, rules_json, target_region_codes FROM coupons WHERE store_public_id = %s ORDER BY created_at DESC",
+                    (store_public_id,),
                 )
                 result = {"coupons": [self._coupon_dto(row, store_public_id)
                                       for row in cursor.fetchall()]}
@@ -606,6 +739,34 @@ class Handler(BaseHTTPRequestHandler):
             if conn:
                 conn.rollback()
             return self.error(503, "SERVICE_UNAVAILABLE", "매장 정보를 불러올 수 없습니다.")
+        finally:
+            if conn:
+                conn.close()
+
+    def do_PUT(self):
+        path = urlparse(self.path).path
+        profile_match = re.fullmatch(r"/api/v1/business/stores/([^/]+)/profile", path)
+        if not profile_match:
+            return self.send_json(404, {"error": "not_found"})
+        account_id = self._actor()
+        if account_id is None:
+            return
+        body = self._body()
+        if body is None:
+            return
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            store = self._owned_store(cursor, account_id, profile_match.group(1), lock=True)
+            if not store:
+                conn.rollback()
+                return self.error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
+            return self._update_store_profile(conn, cursor, store, profile_match.group(1), body)
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.error(503, "SERVICE_UNAVAILABLE", "매장 설정을 저장할 수 없습니다.")
         finally:
             if conn:
                 conn.close()
@@ -922,8 +1083,8 @@ class Handler(BaseHTTPRequestHandler):
             conn.rollback()
             return self.error(400, "INVALID_REQUEST", "쿠폰 PIN을 확인해 주세요.")
         cursor.execute(
-            "SELECT id FROM coupons WHERE merchant_ref = %s AND coupon_public_id = %s FOR UPDATE",
-            (store["merchant_ref"], coupon_public_id),
+            "SELECT id FROM coupons WHERE store_public_id = %s AND coupon_public_id = %s FOR UPDATE",
+            (store["store_public_id"], coupon_public_id),
         )
         coupon = cursor.fetchone()
         if not coupon:
@@ -1022,10 +1183,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(400, "INVALID_REQUEST", "만료 일시 형식이 올바르지 않습니다.")
         coupon_id = str(uuid.uuid4())
         cursor.execute(
-            "INSERT INTO coupons (coupon_public_id, merchant_ref, title, status, discount_type, discount_value, "
+            "INSERT INTO coupons (coupon_public_id, merchant_ref, store_public_id, title, status, discount_type, discount_value, "
             "expires_at, issued_count, claimed_count, rules_json, target_region_codes, created_at) "
-            "VALUES (%s, %s, %s, 'draft', %s, %s, %s, %s, 0, %s, %s, NOW(6))",
-            (coupon_id, store["merchant_ref"], title.strip(), discount_type, discount_value,
+            "VALUES (%s, %s, %s, %s, 'draft', %s, %s, %s, %s, 0, %s, %s, NOW(6))",
+            (coupon_id, store["merchant_ref"], store_public_id, title.strip(), discount_type, discount_value,
              expires_value, issued_count, json.dumps(rules, ensure_ascii=False, separators=(",", ":")),
              json.dumps(target_region_codes, separators=(",", ":")) if target_region_codes is not None else None),
         )
@@ -1041,8 +1202,8 @@ class Handler(BaseHTTPRequestHandler):
     def _publish_coupon(self, conn, cursor, store, store_public_id, coupon_public_id, idempotency_key):
         cursor.execute(
             "SELECT coupon_public_id, title, status, issued_count FROM coupons "
-            "WHERE merchant_ref = %s AND coupon_public_id = %s FOR UPDATE",
-            (store["merchant_ref"], coupon_public_id),
+            "WHERE store_public_id = %s AND coupon_public_id = %s FOR UPDATE",
+            (store_public_id, coupon_public_id),
         )
         coupon = cursor.fetchone()
         if not coupon:
@@ -1110,8 +1271,8 @@ class Handler(BaseHTTPRequestHandler):
             to_allocate -= applied
         cursor.execute(
             "UPDATE coupons SET status = 'published', published_at = NOW(6) "
-            "WHERE coupon_public_id = %s AND merchant_ref = %s AND status = 'draft'",
-            (coupon_public_id, store["merchant_ref"]),
+            "WHERE coupon_public_id = %s AND store_public_id = %s AND status = 'draft'",
+            (coupon_public_id, store_public_id),
         )
         if cursor.rowcount != 1:
             conn.rollback()

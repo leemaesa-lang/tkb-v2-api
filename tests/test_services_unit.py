@@ -238,6 +238,40 @@ class ConsumerApiTests(unittest.TestCase):
                 "target_region_codes": json.dumps(["Gangnam"]),
             })
 
+    def test_public_coupon_dto_includes_store_address_and_validated_consumer_category(self):
+        dto = self.api.public_coupon_dto({
+            "coupon_public_id": "coupon-address", "title": "Address", "status": "published",
+            "address": "서울특별시 강남구 테헤란로 1, 2층", "store_name": "Unit Store",
+            "rules_json": json.dumps({"categoryId": "food", "subCategory": "한식"}),
+        })
+        self.assertEqual(dto["address"], "서울특별시 강남구 테헤란로 1, 2층")
+        self.assertEqual(dto["category_id"], "food")
+        self.assertEqual(dto["sub_category"], "한식")
+        invalid = self.api.public_coupon_dto({
+            "coupon_public_id": "coupon-invalid-category", "title": "Invalid", "status": "published",
+            "rules_json": {"categoryId": "food", "subCategory": "호텔"},
+        })
+        self.assertIsNone(invalid["category_id"])
+        self.assertIsNone(invalid["sub_category"])
+
+    def test_public_coupon_query_joins_the_coupon_store_id_for_address(self):
+        handler = _handler(self.api.Handler, "/api/public/coupons")
+        cursor = Mock()
+        cursor.fetchall.return_value = [{
+            "coupon_public_id": "coupon-address", "title": "Address", "status": "published",
+            "store_name": "Unit Store", "address": "서울특별시 강남구 테헤란로 1",
+            "rules_json": {"categoryId": "cafe", "subCategory": "카페"},
+        }]
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.object(self.api, "db", return_value=connection): handler.do_GET()
+        dto = handler.responses[0][1]["coupons"][0]
+        self.assertEqual(dto["address"], "서울특별시 강남구 테헤란로 1")
+        self.assertEqual(dto["category_id"], "cafe")
+        sql = cursor.execute.call_args.args[0]
+        self.assertIn("ON so.store_public_id=c.store_public_id", sql)
+        self.assertNotIn("so.merchant_ref", sql)
+        connection.commit.assert_called_once()
+
     def test_public_coupon_list_selects_target_region_codes(self):
         handler = _handler(self.api.Handler, "/api/public/coupons")
         cursor = Mock()
@@ -502,6 +536,88 @@ class MerchantApiTests(unittest.TestCase):
         self.assertIn("LEFT JOIN", cursor.execute.call_args.args[0])
         connection.commit.assert_called_once()
 
+    def test_store_profile_get_is_authenticated_and_scoped_to_owned_store(self):
+        row = {
+            "store_public_id": "store-path", "business_account_id": "business-unit-1",
+            "merchant_ref": "internal-ref", "store_name": "Unit Store", "industry": "한식",
+            "phone": "02-1234-5678", "status": "ACTIVE", "road_address": "서울특별시 강남구 테헤란로 1",
+            "detail_address": "2층", "postal_code": "06132", "province": "서울특별시",
+            "district": "강남구", "administrative_district": "역삼동", "administrative_code": "1168010100",
+            "latitude": None, "longitude": None, "location_confirmed": 0, "extra_address": "건물명",
+            "business_type": "식당·맛집", "business_kind": "한식", "representative": "홍길동",
+            "business_number": "123-45-67890", "referrer_number": "", "owner_phone": "010-1234-5678",
+            "photo_count": 0, "operating": 1, "coupon_publish_on": 1, "coupon_exposure_on": 1,
+        }
+        cursor = Mock(); cursor.fetchone.return_value = row
+        connection = self._conn(cursor)
+        handler = _handler(self.api.Handler, "/api/v1/business/stores/store-path/profile",
+                           {"Authorization": "Bearer " + self._token()})
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection): handler.do_GET()
+        status, dto = handler.responses[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(dto["roadAddress"], "서울특별시 강남구 테헤란로 1")
+        self.assertEqual(dto["region"], "서울특별시 강남구 역삼동")
+        self.assertEqual(dto["businessType"], "식당·맛집")
+        self.assertEqual(dto["businessKind"], "한식")
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("business_account_id = %s", sql)
+        self.assertEqual(params, ("business-unit-1", "store-path"))
+        connection.commit.assert_called_once()
+
+    def test_store_profile_put_persists_address_categories_and_settings(self):
+        before = {
+            "store_public_id": "store-path", "business_account_id": "business-unit-1",
+            "merchant_ref": "internal-ref", "store_name": "Unit Store", "industry": "카페",
+            "phone": "02-1234-5678", "status": "ACTIVE",
+        }
+        after = {
+            **before, "road_address": "서울특별시 강남구 봉은사로 10", "detail_address": "3층",
+            "postal_code": "06132", "province": "서울특별시", "district": "강남구",
+            "administrative_district": "삼성동", "administrative_code": "1168058000",
+            "latitude": None, "longitude": None, "location_confirmed": 0, "extra_address": None,
+            "business_type": "식당·맛집", "business_kind": "한식", "representative": "홍길동",
+            "business_number": "123-45-67890", "referrer_number": "", "owner_phone": "010-1234-5678",
+            "photo_count": 2, "operating": 1, "coupon_publish_on": 0, "coupon_exposure_on": 1,
+        }
+        body = json.dumps({
+            "roadAddress": after["road_address"], "detailAddress": "3층",
+            "administrativeDistrict": "삼성동", "administrativeCode": "1168058000",
+            "businessType": "식당·맛집", "businessKind": "한식", "industry": "한식",
+            "representative": "홍길동", "bizNumber": "123-45-67890", "ownerPhone": "010-1234-5678",
+            "photoCount": 2, "operating": True, "couponPublishOn": False, "couponExposureOn": True,
+        }).encode()
+        cursor = Mock(); cursor.fetchone.side_effect = [before, after]
+        connection = self._conn(cursor)
+        handler = _handler(self.api.Handler, "/api/v1/business/stores/store-path/profile",
+                           {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection): handler.do_PUT()
+        status, dto = handler.responses[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(dto["roadAddress"], after["road_address"])
+        self.assertEqual(dto["administrativeDistrict"], "삼성동")
+        self.assertEqual(dto["businessKind"], "한식")
+        self.assertFalse(dto["couponPublishOn"])
+        update_sql, update_params = cursor.execute.call_args_list[1].args
+        self.assertIn("road_address = %s", update_sql)
+        self.assertIn("administrative_code = %s", update_sql)
+        self.assertIn("business_kind = %s", update_sql)
+        self.assertEqual(update_params[-2:], ("store-path", "business-unit-1"))
+        connection.commit.assert_called_once()
+
+    def test_store_profile_wrong_owner_returns_not_found_without_update(self):
+        cursor = Mock(); cursor.fetchone.return_value = None
+        connection = self._conn(cursor)
+        body = json.dumps({"roadAddress": "서울특별시 강남구 테헤란로 1"}).encode()
+        handler = _handler(self.api.Handler, "/api/v1/business/stores/other-store/profile",
+                           {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection): handler.do_PUT()
+        self.assertEqual(handler.responses[0][0], 404)
+        self.assertEqual(cursor.execute.call_count, 1)
+        connection.rollback.assert_called_once()
+
     def test_legacy_merchant_reference_routes_are_disabled(self):
         for method, path in (("GET", "/api/coupons"), ("POST", "/api/coupons/23/publish"),
                              ("POST", "/api/merchant/coupon-claims/42/redeem")):
@@ -749,7 +865,7 @@ class MerchantApiTests(unittest.TestCase):
             "claimPublicId": "323e4567-e89b-12d3-a456-426614174000", "claimId": "42",
             "status": "claimed", "claimedAt": "2027-01-01T10:00:00+09:00", "redeemedAt": None
         }]))
-        self.assertEqual(cursor.execute.call_args_list[1].args[1], ("internal-ref", "coupon-path"))
+        self.assertEqual(cursor.execute.call_args_list[1].args[1], ("store-path", "coupon-path"))
         self.assertEqual(cursor.execute.call_args_list[2].args[1], (7,))
 
     def test_redeem_requires_idempotency_key(self):
