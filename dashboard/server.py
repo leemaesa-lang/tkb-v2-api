@@ -80,6 +80,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/health":
                 rows = query_ro("SELECT COUNT(*) FROM region_master WHERE is_active=1;")
                 return self._send(200, {"ok": True, "service": "dashboard-v2", "region_active": int(rows[0][0])})
+            if path == "/api/public/coupons":
+                rows = query_ro(
+                    "SELECT id, title, status, created_at FROM coupons "
+                    "WHERE status = 'published' ORDER BY created_at DESC;"
+                )
+                return self._send(200, {"coupons": [
+                    {"id": int(r[0]), "title": r[1], "status": r[2], "created_at": r[3]}
+                    for r in rows
+                ]})
             if path == "/api/regions":
                 rows = query_ro(
                     "SELECT region_code, sido_name, sigungu_name, dong_name "

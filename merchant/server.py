@@ -194,6 +194,10 @@ class Handler(BaseHTTPRequestHandler):
             self.error(401, "UNAUTHORIZED", "인증이 필요합니다.")
         return None
 
+    def _verify_coupon_pin(self, store, pin):
+        """Fail-closed adapter until an approved server-side PIN verifier exists."""
+        return None
+
     def _owned_store(self, cursor, account_id, store_public_id, *, lock=False):
         suffix = " FOR UPDATE" if lock else ""
         cursor.execute(
@@ -255,12 +259,19 @@ class Handler(BaseHTTPRequestHandler):
                 if conn:
                     conn.close()
 
+        claims_match = re.fullmatch(
+            r"/api/v1/business/stores/([^/]+)/coupons/([^/]+)/claims", path
+        )
         match = re.fullmatch(r"/api/v1/business/stores/([^/]+)/(coupons|wallet|ledger)", path)
-        if not match:
+        if not match and not claims_match:
             if path.startswith("/api/coupons") or path.startswith("/api/merchant/coupon-claims/"):
                 return self.send_json(404, {"error": "not_found"})
             return self.error(404, "NOT_FOUND", "요청한 경로를 찾을 수 없습니다.")
-        store_public_id, resource = match.groups()
+        if claims_match:
+            store_public_id, coupon_public_id = claims_match.groups()
+            resource = "claims"
+        else:
+            store_public_id, resource = match.groups()
         account_id = self._actor()
         if account_id is None:
             return
@@ -272,7 +283,33 @@ class Handler(BaseHTTPRequestHandler):
             if not store:
                 conn.rollback()
                 return self.error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
-            if resource == "coupons":
+            if resource == "claims":
+                coupon_public_id = claims_match.group(2)
+                cursor.execute(
+                    "SELECT id FROM coupons WHERE merchant_ref = %s AND coupon_public_id = %s",
+                    (store["merchant_ref"], coupon_public_id),
+                )
+                coupon = cursor.fetchone()
+                if not coupon:
+                    conn.rollback()
+                    return self.error(404, "NOT_FOUND", "쿠폰을 찾을 수 없습니다.")
+                cursor.execute(
+                    "SELECT id, status, claimed_at FROM coupon_claims "
+                    "WHERE coupon_id = %s ORDER BY claimed_at DESC, id DESC",
+                    (coupon["id"],),
+                )
+                claims = []
+                for row in cursor.fetchall():
+                    status = str(row["status"]).lower()
+                    if status not in {"claimed", "redeemed", "cancelled"}:
+                        conn.rollback()
+                        return self.error(503, "INVALID_CLAIM_STATUS", "청구 상태를 확인할 수 없습니다.")
+                    claims.append({
+                        "claimPublicId": str(row["id"]), "status": status,
+                        "claimedAt": _date_value(row["claimed_at"]), "redeemedAt": None,
+                    })
+                result = claims
+            elif resource == "coupons":
                 cursor.execute(
                     "SELECT coupon_public_id, title, status, discount_type, discount_value, expires_at, "
                     "issued_count, claimed_count FROM coupons WHERE merchant_ref = %s ORDER BY created_at DESC",
@@ -324,26 +361,35 @@ class Handler(BaseHTTPRequestHandler):
         publish_match = re.fullmatch(
             r"/api/v1/business/stores/([^/]+)/coupons/([^/]+)/publish", path
         )
-        if not create_match and not publish_match:
+        redeem_match = re.fullmatch(
+            r"/api/v1/business/stores/([^/]+)/coupons/([^/]+)/claims/(\d+)/redeem", path
+        )
+        if not create_match and not publish_match and not redeem_match:
             return self.send_json(404, {"error": "not_found"})
 
         account_id = self._actor()
         if account_id is None:
             return
-        body = self._body() if create_match else {}
+        body = self._body() if create_match or redeem_match else {}
         if body is None:
             return
-        store_public_id = (create_match or publish_match).group(1)
+        store_public_id = (create_match or publish_match or redeem_match).group(1)
         conn = None
         try:
             conn = db()
             cursor = conn.cursor(dictionary=True)
-            store = self._owned_store(cursor, account_id, store_public_id, lock=bool(publish_match))
+            store = self._owned_store(
+                cursor, account_id, store_public_id, lock=bool(publish_match or redeem_match)
+            )
             if not store:
                 conn.rollback()
                 return self.error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
             if create_match:
                 return self._create_coupon(conn, cursor, store, store_public_id, body)
+            if redeem_match:
+                return self._redeem_claim(
+                    conn, cursor, store, redeem_match.group(2), redeem_match.group(3), body
+                )
             coupon_public_id = publish_match.group(2)
             idempotency_key = self.headers.get("Idempotency-Key", "")
             if not isinstance(idempotency_key, str) or not idempotency_key.strip() or len(idempotency_key) > 128:
@@ -504,6 +550,60 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(503, "SERVICE_UNAVAILABLE", "인증 서비스를 사용할 수 없습니다.")
         except Exception:
             return self.error(503, "SERVICE_UNAVAILABLE", "인증 서비스를 사용할 수 없습니다.")
+
+    def _redeem_claim(self, conn, cursor, store, coupon_public_id, claim_id, body):
+        key = self.headers.get("Idempotency-Key", "")
+        if not isinstance(key, str) or not key.strip() or len(key) > 128:
+            conn.rollback()
+            return self.error(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key 헤더가 필요합니다.")
+        pin = body.get("pin")
+        if not isinstance(pin, str) or not pin or len(pin) > 128:
+            conn.rollback()
+            return self.error(400, "INVALID_REQUEST", "쿠폰 PIN을 확인해 주세요.")
+        cursor.execute(
+            "SELECT id FROM coupons WHERE merchant_ref = %s AND coupon_public_id = %s FOR UPDATE",
+            (store["merchant_ref"], coupon_public_id),
+        )
+        coupon = cursor.fetchone()
+        if not coupon:
+            conn.rollback()
+            return self.error(404, "NOT_FOUND", "쿠폰을 찾을 수 없습니다.")
+        cursor.execute(
+            "SELECT id, status FROM coupon_claims WHERE id = %s AND coupon_id = %s FOR UPDATE",
+            (claim_id, coupon["id"]),
+        )
+        claim = cursor.fetchone()
+        if not claim:
+            conn.rollback()
+            return self.error(404, "NOT_FOUND", "쿠폰 청구를 찾을 수 없습니다.")
+        status = str(claim["status"]).lower()
+        if status == "redeemed":
+            conn.commit()
+            return self.send_json(200, {
+                "claimPublicId": str(claim["id"]), "couponPublicId": coupon_public_id, "status": "redeemed"
+            })
+        if status != "claimed":
+            conn.rollback()
+            return self.error(409, "CONFLICT", "현재 청구 상태에서는 사용할 수 없습니다.")
+        verified = self._verify_coupon_pin(store, pin)
+        if verified is None:
+            conn.rollback()
+            return self.error(503, "PIN_VERIFIER_UNAVAILABLE", "쿠폰 PIN 검증 기능이 준비되지 않았습니다.")
+        if verified is not True:
+            conn.rollback()
+            return self.error(403, "INVALID_COUPON_PIN", "쿠폰 PIN이 올바르지 않습니다.")
+        cursor.execute(
+            "UPDATE coupon_claims SET status = 'redeemed' "
+            "WHERE id = %s AND coupon_id = %s AND status = 'claimed'",
+            (claim["id"], coupon["id"]),
+        )
+        if cursor.rowcount != 1:
+            conn.rollback()
+            return self.error(409, "CONFLICT", "쿠폰 청구 상태가 변경되었습니다.")
+        conn.commit()
+        return self.send_json(200, {
+            "claimPublicId": str(claim["id"]), "couponPublicId": coupon_public_id, "status": "redeemed"
+        })
 
     def _create_coupon(self, conn, cursor, store, store_public_id, body):
         title = body.get("title")

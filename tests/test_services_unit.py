@@ -269,6 +269,25 @@ class ConsumerApiTests(unittest.TestCase):
         connection.commit.assert_called_once()
         connection.close.assert_called_once()
 
+    def test_claim_cancel_accepts_numeric_id_and_updates_only_claimed_row(self):
+        token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
+        handler = _handler(self.api.Handler, "/api/v1/claims/42/cancel", {"Authorization": "Bearer " + token})
+        cursor = Mock(); cursor.fetchone.return_value = {"ROW_COUNT()": 1}
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, {"CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection): handler.do_POST()
+        self.assertEqual(handler.responses[0], (200, {"updated": True}))
+        self.assertIn("status='claimed'", cursor.execute.call_args_list[0].args[0])
+        self.assertEqual(cursor.execute.call_args_list[0].args[1], ("42", "consumer-unit-1"))
+
+    def test_consumer_has_no_direct_redeem_route(self):
+        token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
+        handler = _handler(self.api.Handler, "/api/v1/claims/42/redeem", {"Authorization": "Bearer " + token})
+        with patch.dict(os.environ, {"CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db") as db: handler.do_POST()
+        self.assertEqual(handler.responses[0], (404, {"error": "not_found"}))
+        db.assert_not_called()
+
 
 class MerchantApiTests(unittest.TestCase):
     @classmethod
@@ -419,6 +438,71 @@ class MerchantApiTests(unittest.TestCase):
                              for call in cursor.execute.call_args_list))
         connection.rollback.assert_called_once()
         connection.commit.assert_not_called()
+
+    def test_claim_list_is_scoped_to_owned_store_and_emits_lowercase_states(self):
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"}, {"id": 7}
+        ]
+        cursor.fetchall.return_value = [{"id": 42, "status": "CLAIMED", "claimed_at": "2027-01-01T10:00:00+09:00"}]
+        connection = self._conn(cursor)
+        handler = _handler(self.api.Handler,
+            "/api/v1/business/stores/store-path/coupons/coupon-path/claims",
+            {"Authorization": "Bearer " + self._token()})
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection): handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, [{
+            "claimPublicId": "42", "status": "claimed", "claimedAt": "2027-01-01T10:00:00+09:00", "redeemedAt": None
+        }]))
+        self.assertEqual(cursor.execute.call_args_list[1].args[1], ("internal-ref", "coupon-path"))
+        self.assertEqual(cursor.execute.call_args_list[2].args[1], (7,))
+
+    def test_redeem_requires_idempotency_key(self):
+        cursor = Mock(); cursor.fetchone.return_value = {"store_public_id": "store-path", "merchant_ref": "internal-ref"}
+        connection = self._conn(cursor)
+        body = json.dumps({"pin": "1234"}).encode()
+        handler = _handler(self.api.Handler,
+            "/api/v1/business/stores/store-path/coupons/coupon-path/claims/42/redeem",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection): handler.do_POST()
+        self.assertEqual(handler.responses[0][0], 400)
+        self.assertEqual(cursor.execute.call_count, 1)
+        connection.rollback.assert_called_once()
+
+    def test_redeem_fails_closed_without_pin_verifier(self):
+        cursor = Mock(); cursor.fetchone.side_effect = [
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"}, {"id": 7}, {"id": 42, "status": "claimed"}
+        ]
+        connection = self._conn(cursor)
+        body = json.dumps({"pin": "1234"}).encode()
+        handler = _handler(self.api.Handler,
+            "/api/v1/business/stores/store-path/coupons/coupon-path/claims/42/redeem",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body)), "Idempotency-Key": "redeem-key"}, body)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection): handler.do_POST()
+        self.assertEqual(handler.responses[0][0], 503)
+        self.assertEqual(handler.responses[0][1]["code"], "PIN_VERIFIER_UNAVAILABLE")
+        self.assertFalse(any("UPDATE coupon_claims" in call.args[0] for call in cursor.execute.call_args_list))
+        connection.rollback.assert_called_once()
+
+    def test_redeem_transitions_only_owned_claim_and_returns_lowercase_status(self):
+        cursor = Mock(); cursor.fetchone.side_effect = [
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"}, {"id": 7}, {"id": 42, "status": "claimed"}
+        ]; cursor.rowcount = 1
+        connection = self._conn(cursor)
+        body = json.dumps({"pin": "1234"}).encode()
+        handler = _handler(self.api.Handler,
+            "/api/v1/business/stores/store-path/coupons/coupon-path/claims/42/redeem",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body)), "Idempotency-Key": "redeem-key"}, body)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                with patch.object(self.api.Handler, "_verify_coupon_pin", return_value=True): handler.do_POST()
+        self.assertEqual(handler.responses[0], (200, {"claimPublicId": "42", "couponPublicId": "coupon-path", "status": "redeemed"}))
+        update_sql, update_params = cursor.execute.call_args_list[-1].args
+        self.assertIn("status = 'redeemed'", update_sql)
+        self.assertEqual(update_params, (42, 7))
+        connection.commit.assert_called_once()
 
     def test_refresh_rotates_the_stored_hash_and_returns_a_new_token_pair(self):
         body = json.dumps({"refreshToken": "old-refresh-token"}).encode()
@@ -591,6 +675,21 @@ class DashboardApiTests(unittest.TestCase):
         query = query_ro.call_args.args[0]
         self.assertIn("WHERE is_active = 1", query)
         self.assertIn("LIMIT 200", query)
+
+    def test_public_coupon_list_is_unauthenticated_and_excludes_internal_fields(self):
+        handler = _handler(self.api.Handler, "/api/public/coupons")
+        with patch.object(self.api, "query_ro", return_value=[["7", "Unit", "published", "2027-01-01"]]) as query_ro:
+            handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {"coupons": [{
+            "id": 7, "title": "Unit", "status": "published", "created_at": "2027-01-01"
+        }]}))
+        query = query_ro.call_args.args[0]
+        self.assertIn("status = 'published'", query)
+        self.assertNotIn("merchant_ref", query)
+        with patch.object(self.api, "query_ro", return_value=[]) as query_ro:
+            empty = _handler(self.api.Handler, "/api/public/coupons")
+            empty.do_GET()
+        self.assertEqual(empty.responses[0], (200, {"coupons": []}))
 
     def test_dashboard_coupon_route_rejects_missing_bearer_without_database_call(self):
         handler = _handler(self.api.Handler, "/api/v1/dashboard/stores/store-path/coupons")

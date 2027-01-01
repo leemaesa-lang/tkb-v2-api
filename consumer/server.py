@@ -121,7 +121,9 @@ class Handler(BaseHTTPRequestHandler):
         except Exception: return self.send_json(401, {"error": "unauthorized"})
         path = urlparse(self.path).path
         m = re.fullmatch(r"/api/v1/coupons/([^/]+)/claims", path)
-        cancel = re.fullmatch(r"/api/v1/claims/(\\d+)/cancel", path)
+        cancel = re.fullmatch(r"/api/v1/claims/(\d+)/cancel", path)
+        if not m and not cancel:
+            return self.send_json(404, {"error": "not_found"})
         conn = db()
         try:
             cur = conn.cursor(dictionary=True)
