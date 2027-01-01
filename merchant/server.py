@@ -9,7 +9,7 @@ import os
 import re
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 
@@ -21,6 +21,28 @@ ACCESS_TOKEN_SECONDS = 3600
 REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60
 PUBLISH_UNIT_PRICE_WON = 1000
 MAX_REQUEST_BYTES = 65536
+
+
+class DatabaseCouponPinVerifier:
+    """Default verifier backed by the store-scoped PIN hash table."""
+
+    def verify(self, cursor, store, pin):
+        cursor.execute(
+            "SELECT pin_salt, pin_hash, pin_iterations FROM store_coupon_pins WHERE store_public_id = %s",
+            (store["store_public_id"],),
+        )
+        saved = cursor.fetchone()
+        if not saved:
+            return False
+        iterations = int(saved["pin_iterations"])
+        salt, expected = bytes(saved["pin_salt"]), bytes(saved["pin_hash"])
+        if not 210000 <= iterations <= 1000000 or len(salt) != 16 or len(expected) != 32:
+            raise ValueError("invalid stored PIN hash")
+        actual = hashlib.pbkdf2_hmac("sha256", pin.encode("ascii"), salt, iterations)
+        return hmac.compare_digest(actual, expected)
+
+
+PIN_VERIFIER = DatabaseCouponPinVerifier()
 
 
 def load_config():
@@ -121,6 +143,42 @@ def actor(handler):
     return account_id
 
 
+def _dashboard_actor(handler):
+    """Validate a dashboard-admin HS256 token using its independent secret."""
+    raw = handler.headers.get("Authorization", "")
+    if not isinstance(raw, str) or not raw.startswith("Bearer "):
+        raise ValueError("unauthorized")
+    parts = raw[7:].split(".")
+    if len(parts) != 3:
+        raise ValueError("unauthorized")
+    secret = os.environ.get("DASHBOARD_JWT_SECRET")
+    if not isinstance(secret, str) or len(secret.encode("utf-8")) < 32:
+        raise RuntimeError("dashboard authentication unavailable")
+    signing_input = (parts[0] + "." + parts[1]).encode("ascii")
+    signature = _b64url_decode(parts[2])
+    expected = hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    header = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+    claims = json.loads(_b64url_decode(parts[1]).decode("utf-8"))
+    if (not isinstance(header, dict) or not isinstance(claims, dict)
+            or header.get("alg") != "HS256" or not hmac.compare_digest(signature, expected)):
+        raise ValueError("unauthorized")
+    expires = claims.get("exp")
+    if (isinstance(expires, bool) or not isinstance(expires, (int, float))
+            or expires <= int(time.time()) or claims.get("role") != "dashboard_admin"):
+        raise ValueError("unauthorized")
+    scope = claims.get("scope")
+    if isinstance(scope, str):
+        scopes = scope.split()
+    elif isinstance(scope, list) and all(isinstance(item, str) for item in scope):
+        scopes = scope
+    else:
+        scopes = []
+    stores = claims.get("wallet_write_store_public_ids")
+    if not isinstance(stores, list) or any(not isinstance(item, str) for item in stores):
+        stores = []
+    return {"scopes": set(scopes), "stores": set(stores)}
+
+
 def _password_parts(encoded_hash):
     if not isinstance(encoded_hash, str):
         raise ValueError("invalid password hash")
@@ -194,20 +252,154 @@ class Handler(BaseHTTPRequestHandler):
             self.error(401, "UNAUTHORIZED", "인증이 필요합니다.")
         return None
 
-    def _verify_coupon_pin(self, cursor, store, pin):
-        cursor.execute(
-            "SELECT pin_salt, pin_hash, pin_iterations FROM store_coupon_pins WHERE store_public_id = %s",
-            (store["store_public_id"],),
-        )
-        saved = cursor.fetchone()
-        if not saved:
+    def _dashboard_authorized(self, store_public_id):
+        try:
+            dashboard = _dashboard_actor(self)
+        except RuntimeError:
+            self.error(503, "SERVICE_UNAVAILABLE", "인증 서비스를 사용할 수 없습니다.")
             return False
-        iterations = int(saved["pin_iterations"])
-        salt, expected = bytes(saved["pin_salt"]), bytes(saved["pin_hash"])
-        if not 210000 <= iterations <= 1000000 or len(salt) != 16 or len(expected) != 32:
-            raise ValueError("invalid stored PIN hash")
-        actual = hashlib.pbkdf2_hmac("sha256", pin.encode("ascii"), salt, iterations)
-        return hmac.compare_digest(actual, expected)
+        except Exception:
+            self.error(401, "UNAUTHORIZED", "인증이 필요합니다.")
+            return False
+        if ("wallet:write" not in dashboard["scopes"]
+                or store_public_id not in dashboard["stores"]):
+            self.error(403, "FORBIDDEN", "해당 매장 지갑에 대한 권한이 없습니다.")
+            return False
+        return True
+
+    def _wallet_idempotency_key(self):
+        key = self.headers.get("Idempotency-Key", "")
+        if not isinstance(key, str) or not key.strip() or len(key.strip()) > 128:
+            self.error(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key 헤더가 필요합니다.")
+            return None
+        return key.strip()
+
+    def _event_credit_grant(self, conn, cursor, store_public_id, key, amount_won, validity_days):
+        cursor.execute(
+            "SELECT entry_public_id, entry_type, amount_won, occurred_at, expires_at "
+            "FROM wallet_deposits WHERE store_public_id = %s AND idempotency_key = %s FOR UPDATE",
+            (store_public_id, key),
+        )
+        prior = cursor.fetchone()
+        if prior:
+            cursor.execute(
+                "SELECT lot_uuid, amount_won, expires_at FROM wallet_credit_lots "
+                "WHERE source_entry_public_id = %s FOR UPDATE",
+                (prior["entry_public_id"],),
+            )
+            lot = cursor.fetchone()
+            same_request = (prior["entry_type"] == "EVENT_CREDIT_GRANT"
+                            and int(prior["amount_won"]) == amount_won and lot is not None
+                            and int(lot["amount_won"]) == amount_won)
+            if same_request:
+                expected_expiry = prior["occurred_at"] + timedelta(days=validity_days)
+                same_request = lot["expires_at"] == expected_expiry
+            if not same_request:
+                conn.rollback()
+                return self.error(409, "CONFLICT", "Idempotency-Key가 다른 요청에 사용되었습니다.")
+            result = {"entryPublicId": prior["entry_public_id"], "lotUUID": str(lot["lot_uuid"]),
+                      "amountWon": amount_won, "expiresAt": _date_value(lot["expires_at"])}
+            conn.commit()
+            return self.send_json(201, result)
+
+        cursor.execute("SELECT NOW(6) AS grant_time")
+        grant_time = cursor.fetchone()["grant_time"]
+        expires_at = grant_time + timedelta(days=validity_days)
+        cursor.execute(
+            "SELECT COALESCE(SUM(amount_won), 0) AS balance FROM wallet_deposits "
+            "WHERE store_public_id = %s",
+            (store_public_id,),
+        )
+        balance_after = int(cursor.fetchone()["balance"] or 0) + amount_won
+        entry_id, lot_uuid = str(uuid.uuid4()), str(uuid.uuid4())
+        cursor.execute(
+            "INSERT INTO wallet_deposits (entry_public_id, store_public_id, entry_type, amount_won, "
+            "balance_after_won, idempotency_key, memo, occurred_at, expires_at, clawback_at) "
+            "VALUES (%s, %s, 'EVENT_CREDIT_GRANT', %s, %s, %s, %s, %s, %s, NULL)",
+            (entry_id, store_public_id, amount_won, balance_after, key,
+             "행사 크레딧 지급", grant_time, expires_at),
+        )
+        cursor.execute(
+            "INSERT INTO wallet_credit_lots (lot_uuid, store_public_id, source_entry_public_id, "
+            "amount_won, remaining_won, expires_at, clawback_at, created_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s, NULL, %s)",
+            (lot_uuid, store_public_id, entry_id, amount_won, amount_won, expires_at, grant_time),
+        )
+        conn.commit()
+        return self.send_json(201, {"entryPublicId": entry_id, "lotUUID": lot_uuid,
+                                    "amountWon": amount_won, "expiresAt": _date_value(expires_at)})
+
+    def _clawback_lot(self, conn, cursor, store_public_id, lot_uuid, key, *, commit=True, allow_empty=False):
+        memo = "event credit clawback lot:" + str(lot_uuid)
+        cursor.execute(
+            "SELECT entry_public_id, entry_type, amount_won, memo, occurred_at "
+            "FROM wallet_deposits WHERE store_public_id = %s AND idempotency_key = %s FOR UPDATE",
+            (store_public_id, key),
+        )
+        prior = cursor.fetchone()
+        if prior:
+            if prior["entry_type"] != "EVENT_CREDIT_CLAWBACK" or prior["memo"] != memo:
+                return None, (409, "CONFLICT", "Idempotency-Key가 다른 요청에 사용되었습니다.")
+            return {"lotUUID": str(lot_uuid), "amountWon": -int(prior["amount_won"]),
+                    "clawbackAt": _date_value(prior["occurred_at"]), "status": "clawed_back"}, None
+
+        cursor.execute(
+            "SELECT lot_uuid, remaining_won, clawback_at FROM wallet_credit_lots "
+            "WHERE store_public_id = %s AND lot_uuid = %s FOR UPDATE",
+            (store_public_id, str(lot_uuid)),
+        )
+        lot = cursor.fetchone()
+        if not lot:
+            return None, (404, "NOT_FOUND", "크레딧 lot을 찾을 수 없습니다.")
+        if lot["clawback_at"] is not None:
+            return None, (409, "CONFLICT", "이미 회수된 크레딧 lot입니다.")
+        remaining = int(lot["remaining_won"])
+        if remaining <= 0:
+            if not allow_empty:
+                return None, (409, "CONFLICT", "회수할 잔여 크레딧이 없습니다.")
+            cursor.execute("SELECT NOW(6) AS clawback_time")
+            clawback_time = cursor.fetchone()["clawback_time"]
+            cursor.execute(
+                "UPDATE wallet_credit_lots SET remaining_won = 0, clawback_at = %s "
+                "WHERE store_public_id = %s AND lot_uuid = %s AND clawback_at IS NULL",
+                (clawback_time, store_public_id, str(lot_uuid)),
+            )
+            return {"lotUUID": str(lot_uuid), "amountWon": 0,
+                    "clawbackAt": _date_value(clawback_time), "status": "expired"}, None
+        cursor.execute(
+            "SELECT COALESCE(SUM(amount_won), 0) AS balance FROM wallet_deposits "
+            "WHERE store_public_id = %s",
+            (store_public_id,),
+        )
+        balance_after = int(cursor.fetchone()["balance"] or 0) - remaining
+        entry_id = str(uuid.uuid4())
+        cursor.execute(
+            "SELECT NOW(6) AS clawback_time")
+        clawback_time = cursor.fetchone()["clawback_time"]
+        cursor.execute(
+            "INSERT INTO wallet_deposits (entry_public_id, store_public_id, entry_type, amount_won, "
+            "balance_after_won, idempotency_key, memo, occurred_at, expires_at, clawback_at) "
+            "VALUES (%s, %s, 'EVENT_CREDIT_CLAWBACK', %s, %s, %s, %s, %s, NULL, %s)",
+            (entry_id, store_public_id, -remaining, balance_after, key, memo, clawback_time, clawback_time),
+        )
+        cursor.execute(
+            "UPDATE wallet_credit_lots SET remaining_won = 0, clawback_at = %s "
+            "WHERE store_public_id = %s AND lot_uuid = %s AND clawback_at IS NULL",
+            (clawback_time, store_public_id, str(lot_uuid)),
+        )
+        if cursor.rowcount != 1:
+            return None, (409, "CONFLICT", "크레딧 lot 상태가 변경되었습니다.")
+        result = {"lotUUID": str(lot_uuid), "amountWon": remaining,
+                  "clawbackAt": _date_value(clawback_time), "status": "clawed_back"}
+        if commit:
+            conn.commit()
+        return result, None
+
+    def _verify_coupon_pin(self, cursor, store, pin):
+        verifier = PIN_VERIFIER
+        if verifier is None or not callable(getattr(verifier, "verify", None)):
+            raise RuntimeError("PIN verifier unavailable")
+        return bool(verifier.verify(cursor, store, pin))
 
     def _owned_store(self, cursor, account_id, store_public_id, *, lock=False):
         suffix = " FOR UPDATE" if lock else ""
@@ -246,6 +438,38 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/health":
             return self.send_json(200, {"ok": True})
+        if path == "/api/v1/business/membership":
+            account_id = self._actor()
+            if account_id is None:
+                return
+            conn = None
+            try:
+                conn = db()
+                cursor = conn.cursor(dictionary=True)
+                cursor.execute(
+                    "SELECT bm.signup_at, bm.promotion_days, bm.promotion_expires_at "
+                    "FROM business_accounts ba LEFT JOIN business_memberships bm "
+                    "ON bm.business_account_id = ba.business_account_id "
+                    "WHERE ba.business_account_id = %s AND ba.status = 'ACTIVE'",
+                    (account_id,),
+                )
+                membership = cursor.fetchone()
+                if not membership:
+                    conn.rollback()
+                    return self.error(404, "NOT_FOUND", "사업자 계정을 찾을 수 없습니다.")
+                result = {"signup_at": _date_value(membership["signup_at"]),
+                          "promotion_days": membership["promotion_days"],
+                          "promotion_expires_at": _date_value(membership["promotion_expires_at"])}
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, result)
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.error(503, "SERVICE_UNAVAILABLE", "멤버십 정보를 불러올 수 없습니다.")
+            finally:
+                if conn:
+                    conn.close()
         if path == "/api/v1/business/stores":
             account_id = self._actor()
             if account_id is None:
@@ -313,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
                     conn.rollback()
                     return self.error(404, "NOT_FOUND", "쿠폰을 찾을 수 없습니다.")
                 cursor.execute(
-                    "SELECT id, status, claimed_at, redeemed_at FROM coupon_claims "
+                    "SELECT id, claim_public_id, status, claimed_at, redeemed_at FROM coupon_claims "
                     "WHERE coupon_id = %s ORDER BY claimed_at DESC, id DESC",
                     (coupon["id"],),
                 )
@@ -324,7 +548,7 @@ class Handler(BaseHTTPRequestHandler):
                         conn.rollback()
                         return self.error(503, "INVALID_CLAIM_STATUS", "청구 상태를 확인할 수 없습니다.")
                     claims.append({
-                        "claimPublicId": str(row["id"]), "status": status,
+                        "claimPublicId": str(row["claim_public_id"]), "claimId": str(row["id"]), "status": status,
                         "claimedAt": _date_value(row["claimed_at"]),
                         "redeemedAt": _date_value(row["redeemed_at"]) if row["redeemed_at"] else None,
                     })
@@ -344,11 +568,25 @@ class Handler(BaseHTTPRequestHandler):
                     (store_public_id,),
                 )
                 balance = int(cursor.fetchone()["available_balance_won"] or 0)
+                cursor.execute(
+                    "SELECT COALESCE(SUM(remaining_won), 0) AS remaining_won, COUNT(*) AS lot_count, "
+                    "MIN(expires_at) AS next_expiry_at FROM wallet_credit_lots "
+                    "WHERE store_public_id = %s AND remaining_won > 0 AND expires_at > NOW(6) "
+                    "AND clawback_at IS NULL",
+                    (store_public_id,),
+                )
+                credits = cursor.fetchone()
                 result = {"storePublicId": store_public_id, "availableBalanceWon": balance,
-                          "couponPublishUnitPriceWon": PUBLISH_UNIT_PRICE_WON}
+                          "couponPublishUnitPriceWon": PUBLISH_UNIT_PRICE_WON,
+                          "eventCreditSummary": {
+                              "availableWon": int(credits["remaining_won"] or 0),
+                              "lotCount": int(credits["lot_count"] or 0),
+                              "nextExpiryAt": _date_value(credits["next_expiry_at"]),
+                          }}
             else:
                 cursor.execute(
-                    "SELECT entry_public_id, entry_type, amount_won, balance_after_won, memo, occurred_at "
+                    "SELECT entry_public_id, entry_type, amount_won, balance_after_won, memo, occurred_at, "
+                    "expires_at, clawback_at "
                     "FROM wallet_deposits WHERE store_public_id = %s ORDER BY occurred_at DESC, entry_public_id DESC",
                     (store_public_id,),
                 )
@@ -356,7 +594,9 @@ class Handler(BaseHTTPRequestHandler):
                     {"entryPublicId": row["entry_public_id"],
                      "kind": "DEPOSIT_DEDUCTION" if row["entry_type"] == "COUPON_AD_DEDUCTION" else row["entry_type"],
                      "amount": row["amount_won"], "balanceAfter": row["balance_after_won"],
-                     "memo": row["memo"], "occurredAt": _date_value(row["occurred_at"])}
+                     "memo": row["memo"], "occurredAt": _date_value(row["occurred_at"]),
+                     "expiresAt": _date_value(row["expires_at"]),
+                     "clawbackAt": _date_value(row["clawback_at"])}
                     for row in cursor.fetchall()
                 ]
             cursor.close()
@@ -377,13 +617,97 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/business/auth/logout", "/api/v1/business/account/withdraw",
         }:
             return self._auth_or_account_post(path)
+        event_grant_match = re.fullmatch(
+            r"/api/v1/dashboard/stores/([^/]+)/wallet/event-credits", path
+        )
+        event_clawback_match = re.fullmatch(
+            r"/api/v1/dashboard/stores/([^/]+)/wallet/event-credits/([0-9a-fA-F-]{36})/clawback", path
+        )
+        automatic_clawback_match = re.fullmatch(
+            r"/api/v1/dashboard/stores/([^/]+)/wallet/clawbacks/automatic", path
+        )
+        dashboard_match = event_grant_match or event_clawback_match or automatic_clawback_match
+        if dashboard_match:
+            store_public_id = dashboard_match.group(1)
+            if not self._dashboard_authorized(store_public_id):
+                return
+            body = self._body() if event_grant_match else None
+            if event_grant_match and body is None:
+                return
+            key = self._wallet_idempotency_key() if (event_grant_match or event_clawback_match) else None
+            if (event_grant_match or event_clawback_match) and key is None:
+                return
+            amount_won = body.get("amountWon") if event_grant_match else None
+            validity_days = body.get("validityDays") if event_grant_match else None
+            if event_grant_match and (
+                isinstance(amount_won, bool) or not isinstance(amount_won, int) or amount_won <= 0
+                or isinstance(validity_days, bool) or not isinstance(validity_days, int) or validity_days <= 0
+            ):
+                return self.error(400, "INVALID_REQUEST", "금액과 유효 일수를 확인해 주세요.")
+            conn = None
+            try:
+                conn = db()
+                cursor = conn.cursor(dictionary=True)
+                cursor.execute(
+                    "SELECT store_public_id FROM store_ownerships WHERE store_public_id = %s "
+                    "LIMIT 1 FOR UPDATE",
+                    (store_public_id,),
+                )
+                if not cursor.fetchone():
+                    conn.rollback()
+                    return self.error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
+                if event_grant_match:
+                    return self._event_credit_grant(
+                        conn, cursor, store_public_id, key, amount_won, validity_days
+                    )
+                if event_clawback_match:
+                    result, error = self._clawback_lot(
+                        conn, cursor, store_public_id, event_clawback_match.group(2).lower(), key
+                    )
+                    if error:
+                        conn.rollback()
+                        return self.error(error[0], error[1], error[2])
+                    conn.commit()
+                    return self.send_json(200, result)
+
+                cursor.execute(
+                    "SELECT lot_uuid FROM wallet_credit_lots WHERE store_public_id = %s "
+                    "AND expires_at <= NOW(6) AND (clawback_at IS NULL OR EXISTS ("
+                    "SELECT 1 FROM wallet_deposits AS wd WHERE wd.store_public_id = %s "
+                    "AND wd.idempotency_key = CONCAT('auto-clawback:', wallet_credit_lots.lot_uuid) "
+                    "AND wd.entry_type = 'EVENT_CREDIT_CLAWBACK')) "
+                    "ORDER BY expires_at, lot_uuid FOR UPDATE",
+                    (store_public_id, store_public_id),
+                )
+                due_lots = cursor.fetchall()
+                results = []
+                for due_lot in due_lots:
+                    lot_uuid = str(due_lot["lot_uuid"])
+                    result, error = self._clawback_lot(
+                        conn, cursor, store_public_id, lot_uuid,
+                        "auto-clawback:" + lot_uuid, commit=False, allow_empty=True,
+                    )
+                    if error:
+                        conn.rollback()
+                        return self.error(error[0], error[1], error[2])
+                    results.append(result)
+                conn.commit()
+                return self.send_json(200, {"results": results})
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.error(503, "SERVICE_UNAVAILABLE", "요청을 처리할 수 없습니다.")
+            finally:
+                if conn:
+                    conn.close()
         create_match = re.fullmatch(r"/api/v1/business/stores/([^/]+)/coupons", path)
         pin_match = re.fullmatch(r"/api/v1/business/stores/([^/]+)/coupon-pin", path)
         publish_match = re.fullmatch(
             r"/api/v1/business/stores/([^/]+)/coupons/([^/]+)/publish", path
         )
         redeem_match = re.fullmatch(
-            r"/api/v1/business/stores/([^/]+)/coupons/([^/]+)/claims/(\d+)/redeem", path
+            r"/api/v1/business/stores/([^/]+)/coupons/([^/]+)/claims/(\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/redeem",
+            path,
         )
         if not create_match and not publish_match and not redeem_match and not pin_match:
             return self.send_json(404, {"error": "not_found"})
@@ -588,7 +912,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.error(503, "SERVICE_UNAVAILABLE", "인증 서비스를 사용할 수 없습니다.")
 
-    def _redeem_claim(self, conn, cursor, store, coupon_public_id, claim_id, body):
+    def _redeem_claim(self, conn, cursor, store, coupon_public_id, claim_identifier, body):
         key = self.headers.get("Idempotency-Key", "")
         if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", key):
             conn.rollback()
@@ -598,22 +922,6 @@ class Handler(BaseHTTPRequestHandler):
             conn.rollback()
             return self.error(400, "INVALID_REQUEST", "쿠폰 PIN을 확인해 주세요.")
         cursor.execute(
-            "SELECT coupon_public_id, claim_id, redeemed_at FROM coupon_redemption_idempotency "
-            "WHERE store_public_id = %s AND idempotency_key = %s FOR UPDATE",
-            (store["store_public_id"], key),
-        )
-        prior = cursor.fetchone()
-        if prior:
-            if prior["coupon_public_id"] != coupon_public_id or int(prior["claim_id"]) != int(claim_id):
-                conn.rollback()
-                return self.error(409, "CONFLICT", "Idempotency-Key가 다른 청구에 사용되었습니다.")
-            redeemed_at = _date_value(prior["redeemed_at"])
-            conn.commit()
-            return self.send_json(200, {
-                "claimPublicId": str(claim_id), "couponPublicId": coupon_public_id,
-                "status": "redeemed", "redeemedAt": redeemed_at,
-            })
-        cursor.execute(
             "SELECT id FROM coupons WHERE merchant_ref = %s AND coupon_public_id = %s FOR UPDATE",
             (store["merchant_ref"], coupon_public_id),
         )
@@ -621,18 +929,45 @@ class Handler(BaseHTTPRequestHandler):
         if not coupon:
             conn.rollback()
             return self.error(404, "NOT_FOUND", "쿠폰을 찾을 수 없습니다.")
-        cursor.execute(
-            "SELECT id, status FROM coupon_claims WHERE id = %s AND coupon_id = %s FOR UPDATE",
-            (claim_id, coupon["id"]),
-        )
+        if re.fullmatch(r"\d+", str(claim_identifier)):
+            cursor.execute(
+                "SELECT id, claim_public_id, status FROM coupon_claims WHERE id = %s AND coupon_id = %s FOR UPDATE",
+                (claim_identifier, coupon["id"]),
+            )
+        else:
+            cursor.execute(
+                "SELECT id, claim_public_id, status FROM coupon_claims WHERE claim_public_id = %s AND coupon_id = %s FOR UPDATE",
+                (str(claim_identifier).lower(), coupon["id"]),
+            )
         claim = cursor.fetchone()
         if not claim:
             conn.rollback()
             return self.error(404, "NOT_FOUND", "쿠폰 청구를 찾을 수 없습니다.")
+        cursor.execute(
+            "SELECT coupon_public_id, claim_id, redeemed_at FROM coupon_redemption_idempotency "
+            "WHERE store_public_id = %s AND idempotency_key = %s FOR UPDATE",
+            (store["store_public_id"], key),
+        )
+        prior = cursor.fetchone()
+        if prior:
+            if prior["coupon_public_id"] != coupon_public_id or int(prior["claim_id"]) != int(claim["id"]):
+                conn.rollback()
+                return self.error(409, "CONFLICT", "Idempotency-Key가 다른 청구에 사용되었습니다.")
+            redeemed_at = _date_value(prior["redeemed_at"])
+            conn.commit()
+            return self.send_json(200, {
+                "claimPublicId": str(claim["claim_public_id"]), "claimId": str(claim["id"]),
+                "couponPublicId": coupon_public_id, "status": "redeemed", "redeemedAt": redeemed_at,
+            })
         if str(claim["status"]).lower() != "claimed":
             conn.rollback()
             return self.error(409, "CONFLICT", "현재 청구 상태에서는 사용할 수 없습니다.")
-        if not self._verify_coupon_pin(cursor, store, pin):
+        try:
+            pin_valid = self._verify_coupon_pin(cursor, store, pin)
+        except Exception:
+            conn.rollback()
+            return self.error(503, "PIN_VERIFIER_UNAVAILABLE", "쿠폰 PIN 검증기를 사용할 수 없습니다.")
+        if not pin_valid:
             conn.rollback()
             return self.error(403, "INVALID_COUPON_PIN", "쿠폰 PIN이 올바르지 않습니다.")
         cursor.execute(
@@ -653,7 +988,8 @@ class Handler(BaseHTTPRequestHandler):
         )
         conn.commit()
         return self.send_json(200, {
-            "claimPublicId": str(claim["id"]), "couponPublicId": coupon_public_id,
+            "claimPublicId": str(claim["claim_public_id"]), "claimId": str(claim["id"]),
+            "couponPublicId": coupon_public_id,
             "status": "redeemed", "redeemedAt": _date_value(redeemed_at),
         })
 
@@ -731,6 +1067,21 @@ class Handler(BaseHTTPRequestHandler):
         if coupon["status"] != "draft":
             conn.rollback()
             return self.error(409, "CONFLICT", "현재 쿠폰 상태에서는 게시할 수 없습니다.")
+        cursor.execute(
+            "SELECT lot_uuid FROM wallet_credit_lots WHERE store_public_id = %s "
+            "AND expires_at <= NOW(6) AND clawback_at IS NULL "
+            "ORDER BY expires_at, lot_uuid FOR UPDATE",
+            (store_public_id,),
+        )
+        for due_lot in cursor.fetchall():
+            lot_uuid = str(due_lot["lot_uuid"])
+            _, error = self._clawback_lot(
+                conn, cursor, store_public_id, lot_uuid,
+                "auto-clawback:" + lot_uuid, commit=False, allow_empty=True,
+            )
+            if error:
+                conn.rollback()
+                return self.error(error[0], error[1], error[2])
         amount = int(coupon["issued_count"]) * PUBLISH_UNIT_PRICE_WON
         cursor.execute(
             "SELECT COALESCE(SUM(amount_won), 0) AS available_balance_won "
@@ -743,6 +1094,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(402, "INSUFFICIENT_WALLET_BALANCE", "예치금 잔액이 부족합니다.")
         balance_after = balance - amount
         entry_id = str(uuid.uuid4())
+        cursor.execute(
+            "SELECT lot_uuid, remaining_won FROM wallet_credit_lots "
+            "WHERE store_public_id = %s AND remaining_won > 0 AND expires_at > NOW(6) "
+            "AND clawback_at IS NULL ORDER BY expires_at, lot_uuid FOR UPDATE",
+            (store_public_id,),
+        )
+        allocations = []
+        to_allocate = amount
+        for credit_lot in cursor.fetchall():
+            if to_allocate <= 0:
+                break
+            applied = min(int(credit_lot["remaining_won"]), to_allocate)
+            allocations.append((str(credit_lot["lot_uuid"]), applied))
+            to_allocate -= applied
         cursor.execute(
             "UPDATE coupons SET status = 'published', published_at = NOW(6) "
             "WHERE coupon_public_id = %s AND merchant_ref = %s AND status = 'draft'",
@@ -758,6 +1123,21 @@ class Handler(BaseHTTPRequestHandler):
             (entry_id, store_public_id, -amount, balance_after, coupon_public_id,
              idempotency_key, "쿠폰 발행 광고비 차감"),
         )
+        for lot_uuid, applied in allocations:
+            cursor.execute(
+                "UPDATE wallet_credit_lots SET remaining_won = remaining_won - %s "
+                "WHERE store_public_id = %s AND lot_uuid = %s AND remaining_won >= %s "
+                "AND clawback_at IS NULL",
+                (applied, store_public_id, lot_uuid, applied),
+            )
+            if cursor.rowcount != 1:
+                conn.rollback()
+                return self.error(409, "CONFLICT", "크레딧 lot 상태가 변경되었습니다.")
+            cursor.execute(
+                "INSERT INTO wallet_credit_allocations (wallet_entry_public_id, lot_uuid, amount_won) "
+                "VALUES (%s, %s, %s)",
+                (entry_id, lot_uuid, applied),
+            )
         conn.commit()
         return self.send_json(200, {"couponPublicId": coupon_public_id, "status": "published"})
 

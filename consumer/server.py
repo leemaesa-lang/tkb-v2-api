@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import base64, hashlib, hmac, json, os, re, time
+import base64, hashlib, hmac, json, os, re, time, uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 import mysql.connector
@@ -144,8 +144,44 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 conn.rollback(); self.send_json(500, {"error": "internal_error"})
             finally: conn.close()
-        try: actor(self)
+        try: consumer_ref = actor(self)
         except Exception: return self.send_json(401, {"error": "unauthorized"})
+        if path == "/api/v1/membership":
+            conn = None; cur = None
+            try:
+                conn = db()
+                cur = conn.cursor(dictionary=True)
+                cur.execute(
+                    "SELECT signup_at, promotion_days, promotion_expires_at "
+                    "FROM consumer_memberships WHERE consumer_ref=%s LIMIT 1",
+                    (consumer_ref,),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                def iso(value):
+                    return value.isoformat() if hasattr(value, "isoformat") else value
+                return self.send_json(200, {
+                    "signup_at": iso(row["signup_at"]) if row and row.get("signup_at") is not None else None,
+                    "promotion_days": int(row["promotion_days"]) if row and row.get("promotion_days") is not None else None,
+                    "promotion_expires_at": iso(row["promotion_expires_at"]) if row and row.get("promotion_expires_at") is not None else None,
+                })
+            except mysql.connector.Error:
+                if conn:
+                    try: conn.rollback()
+                    except Exception: pass
+                return self.send_json(503, {"error": "service_unavailable"})
+            except Exception:
+                if conn:
+                    try: conn.rollback()
+                    except Exception: pass
+                return self.send_json(500, {"error": "internal_error"})
+            finally:
+                if cur:
+                    try: cur.close()
+                    except Exception: pass
+                if conn:
+                    try: conn.close()
+                    except Exception: pass
         if path != "/api/v1/coupons":
             return self.send_json(404, {"error": "not_found"})
         conn = db()
@@ -169,7 +205,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception: return self.send_json(401, {"error": "unauthorized"})
         path = urlparse(self.path).path
         m = re.fullmatch(r"/api/v1/coupons/([^/]+)/claims", path)
-        cancel = re.fullmatch(r"/api/v1/claims/(\d+)/cancel", path)
+        cancel = re.fullmatch(
+            r"/api/v1/claims/(\d+|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/cancel",
+            path,
+        )
         if not m and not cancel:
             return self.send_json(404, {"error": "not_found"})
         conn = db()
@@ -190,8 +229,10 @@ class Handler(BaseHTTPRequestHandler):
                     conn.rollback(); return self.send_json(404, {"error": "coupon_not_found"})
                 consumer_hash = hashlib.sha256(consumer_ref.encode("utf-8")).digest()
                 cur.execute(
-                    "SELECT coupon_id, claim_id FROM coupon_claim_idempotency "
-                    "WHERE consumer_hash=%s AND idempotency_key=%s FOR UPDATE",
+                    "SELECT ci.coupon_id, ci.claim_id, cc.claim_public_id "
+                    "FROM coupon_claim_idempotency ci JOIN coupon_claims cc "
+                    "ON cc.coupon_id=ci.coupon_id AND cc.id=ci.claim_id "
+                    "WHERE ci.consumer_hash=%s AND ci.idempotency_key=%s FOR UPDATE",
                     (consumer_hash, idempotency_key),
                 )
                 prior = cur.fetchone()
@@ -199,8 +240,9 @@ class Handler(BaseHTTPRequestHandler):
                     if int(prior["coupon_id"]) != int(coupon["id"]):
                         conn.rollback(); return self.send_json(409, {"error": "idempotency_conflict"})
                     conn.commit()
-                    return self.send_json(200, {
-                        "id": str(prior["claim_id"]), "coupon_id": coupon_public_id, "status": "claimed"
+                    return self.send_json(201, {
+                        "id": str(prior["claim_id"]), "claim_public_id": str(prior["claim_public_id"]),
+                        "coupon_id": coupon_public_id, "status": "claimed"
                     })
                 cur.execute(
                     "SELECT id FROM coupon_claims WHERE coupon_id=%s AND consumer_ref=%s "
@@ -209,10 +251,11 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if cur.fetchone():
                     conn.rollback(); return self.send_json(409, {"error": "already_claimed"})
+                claim_public_id = str(uuid.uuid4())
                 cur.execute(
-                    "INSERT INTO coupon_claims (coupon_id, consumer_ref, status, claimed_at) "
-                    "VALUES (%s,%s,'claimed',NOW(6))",
-                    (coupon["id"], consumer_ref),
+                    "INSERT INTO coupon_claims (claim_public_id, coupon_id, consumer_ref, status, claimed_at) "
+                    "VALUES (%s,%s,%s,'claimed',NOW(6))",
+                    (claim_public_id, coupon["id"], consumer_ref),
                 )
                 claim_id = cur.lastrowid
                 if not claim_id:
@@ -222,28 +265,61 @@ class Handler(BaseHTTPRequestHandler):
                     "UPDATE coupons SET claimed_count=claimed_count+1 WHERE id=%s",
                     (coupon["id"],),
                 )
-                cur.execute(
-                    "INSERT INTO coupon_claim_idempotency "
-                    "(consumer_hash, idempotency_key, coupon_id, claim_id) VALUES (%s,%s,%s,%s)",
-                    (consumer_hash, idempotency_key, coupon["id"], claim_id),
-                )
+                try:
+                    cur.execute(
+                        "INSERT INTO coupon_claim_idempotency "
+                        "(consumer_hash, idempotency_key, coupon_id, claim_id) VALUES (%s,%s,%s,%s)",
+                        (consumer_hash, idempotency_key, coupon["id"], claim_id),
+                    )
+                except Exception as exc:
+                    if getattr(exc, "errno", None) != 1062:
+                        raise
+                    conn.rollback()
+                    cur.execute(
+                        "SELECT ci.coupon_id, ci.claim_id, cc.claim_public_id "
+                        "FROM coupon_claim_idempotency ci JOIN coupon_claims cc "
+                        "ON cc.coupon_id=ci.coupon_id AND cc.id=ci.claim_id "
+                        "WHERE ci.consumer_hash=%s AND ci.idempotency_key=%s FOR UPDATE",
+                        (consumer_hash, idempotency_key),
+                    )
+                    raced = cur.fetchone()
+                    if not raced:
+                        raise
+                    if int(raced["coupon_id"]) != int(coupon["id"]):
+                        conn.rollback()
+                        return self.send_json(409, {"error": "idempotency_conflict"})
+                    conn.commit()
+                    return self.send_json(201, {
+                        "id": str(raced["claim_id"]),
+                        "claim_public_id": str(raced["claim_public_id"]),
+                        "coupon_id": coupon_public_id, "status": "claimed",
+                    })
                 conn.commit()
                 return self.send_json(201, {
-                    "id": str(claim_id), "coupon_id": coupon_public_id, "status": "claimed"
+                    "id": str(claim_id), "claim_public_id": claim_public_id,
+                    "coupon_id": coupon_public_id, "status": "claimed"
                 })
             if cancel:
-                cur.execute(
-                    "SELECT coupon_id FROM coupon_claims WHERE id=%s AND consumer_ref=%s "
-                    "AND status='claimed' FOR UPDATE",
-                    (cancel.group(1), consumer_ref),
-                )
+                claim_identifier = cancel.group(1)
+                if re.fullmatch(r"\d+", claim_identifier):
+                    cur.execute(
+                        "SELECT id, coupon_id FROM coupon_claims WHERE id=%s AND consumer_ref=%s "
+                        "AND status='claimed' FOR UPDATE",
+                        (claim_identifier, consumer_ref),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT id, coupon_id FROM coupon_claims WHERE claim_public_id=%s AND consumer_ref=%s "
+                        "AND status='claimed' FOR UPDATE",
+                        (claim_identifier.lower(), consumer_ref),
+                    )
                 claim = cur.fetchone()
                 if not claim:
                     conn.rollback(); return self.send_json(409, {"updated": False})
                 cur.execute(
                     "UPDATE coupon_claims SET status='cancelled' "
                     "WHERE id=%s AND consumer_ref=%s AND status='claimed'",
-                    (cancel.group(1), consumer_ref),
+                    (claim["id"], consumer_ref),
                 )
                 if cur.rowcount != 1:
                     conn.rollback(); return self.send_json(409, {"updated": False})

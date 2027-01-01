@@ -1,4 +1,5 @@
 import base64, hashlib, hmac, json, os, re, secrets, subprocess, threading, time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -17,6 +18,7 @@ DASHBOARD_TOKEN_TTL_SECONDS = 900
 DASHBOARD_LOGIN_WINDOW_SECONDS = 300
 DASHBOARD_LOGIN_MAX_FAILURES = 5
 DASHBOARD_LOGIN_MAX_BODY_BYTES = 4096
+DASHBOARD_MEMBERSHIP_MAX_BODY_BYTES = 8192
 _dashboard_login_failures = {}
 _dashboard_login_lock = threading.Lock()
 
@@ -70,7 +72,7 @@ def business_actor(headers):
     return account_id
 
 
-def dashboard_actor(headers):
+def _dashboard_bearer_claims(headers, required_scope=None):
     raw = headers.get("Authorization", "")
     if not isinstance(raw, str) or not raw.startswith("Bearer "):
         raise ValueError("unauthorized")
@@ -81,24 +83,193 @@ def dashboard_actor(headers):
     if not isinstance(secret, str) or len(secret.encode("utf-8")) < 32:
         raise RuntimeError("dashboard authentication unavailable")
     decode = lambda item: base64.urlsafe_b64decode(item + "=" * (-len(item) % 4))
-    signed = (parts[0] + "." + parts[1]).encode("ascii")
-    signature = decode(parts[2])
-    expected = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).digest()
-    header, claims = json.loads(decode(parts[0])), json.loads(decode(parts[1]))
+    try:
+        signed = (parts[0] + "." + parts[1]).encode("ascii")
+        signature = decode(parts[2])
+        expected = hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).digest()
+        header = json.loads(decode(parts[0]).decode("utf-8"))
+        claims = json.loads(decode(parts[1]).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("unauthorized") from exc
     if not isinstance(header, dict) or not isinstance(claims, dict):
         raise ValueError("unauthorized")
     if header.get("alg") != "HS256" or not hmac.compare_digest(signature, expected):
         raise ValueError("unauthorized")
-    if claims.get("role") != "dashboard_admin" or int(claims.get("exp", 0)) <= int(time.time()):
+    try:
+        expires = int(claims.get("exp", 0))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("unauthorized") from exc
+    if claims.get("role") != "dashboard_admin" or expires <= int(time.time()):
         raise ValueError("unauthorized")
     scopes = claims.get("scope", [])
-    if isinstance(scopes, str): scopes = scopes.split()
-    stores = claims.get("store_public_ids")
-    if not isinstance(scopes, list) or "coupon_aggregate:read" not in scopes:
+    if isinstance(scopes, str):
+        scopes = scopes.split()
+    if not isinstance(scopes, list) or any(not isinstance(item, str) for item in scopes):
         raise ValueError("unauthorized")
+    if required_scope and required_scope not in scopes:
+        raise PermissionError("insufficient scope")
+    return claims
+
+
+def dashboard_actor(headers):
+    try:
+        claims = _dashboard_bearer_claims(headers, "coupon_aggregate:read")
+    except PermissionError as exc:
+        raise ValueError("unauthorized") from exc
+    stores = claims.get("store_public_ids")
     if not isinstance(stores, list) or any(not isinstance(item, str) or not item for item in stores):
         raise ValueError("unauthorized")
     return set(stores)
+
+
+def _parse_optional_allowlist(name, allowed_store_ids=None):
+    raw = os.environ.get(name)
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    items = [item.strip() for item in raw.split(",")]
+    if (len(items) > 100 or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", item) for item in items)
+            or len(set(items)) != len(items)):
+        return []
+    if allowed_store_ids is not None and any(item not in allowed_store_ids for item in items):
+        return []
+    return items
+
+
+def _dashboard_admin_write_allowlists(store_ids):
+    return {
+        "membership_write_store_public_ids": _parse_optional_allowlist(
+            "DASHBOARD_ADMIN_MEMBERSHIP_WRITE_STORE_PUBLIC_IDS", set(store_ids)
+        ),
+        "membership_write_consumer_refs": _parse_optional_allowlist(
+            "DASHBOARD_ADMIN_MEMBERSHIP_WRITE_CONSUMER_REFS"
+        ),
+        "wallet_write_store_public_ids": _parse_optional_allowlist(
+            "DASHBOARD_ADMIN_WALLET_WRITE_STORE_PUBLIC_IDS", set(store_ids)
+        ),
+    }
+
+
+def _parse_membership_payload(raw_body):
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError("invalid request") from exc
+    if not isinstance(payload, dict) or set(payload) != {"signupAt", "promotionDays"}:
+        raise ValueError("invalid request")
+    signup_at = payload["signupAt"]
+    promotion_days = payload["promotionDays"]
+    parsed_signup = None
+    if signup_at is not None:
+        if not isinstance(signup_at, str) or not signup_at or len(signup_at) > 64 or "T" not in signup_at.upper():
+            raise ValueError("invalid request")
+        try:
+            parsed_signup = datetime.fromisoformat(signup_at[:-1] + "+00:00" if signup_at.endswith("Z") else signup_at)
+        except ValueError as exc:
+            raise ValueError("invalid request") from exc
+        if parsed_signup.tzinfo is None:
+            parsed_signup = parsed_signup.replace(tzinfo=timezone.utc)
+        parsed_signup = parsed_signup.astimezone(timezone.utc)
+    if promotion_days is not None and (type(promotion_days) is not int or promotion_days <= 0):
+        raise ValueError("invalid request")
+    expires_at = None
+    if parsed_signup is not None and promotion_days is not None:
+        try:
+            expires_at = parsed_signup + timedelta(days=promotion_days)
+        except OverflowError as exc:
+            raise ValueError("invalid request") from exc
+    return parsed_signup, promotion_days, expires_at
+
+
+def _membership_iso(value):
+    if value is None:
+        return None
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _dashboard_db_connect():
+    import mysql.connector
+
+    settings = {key: os.environ.get(key) or ENV.get(key) for key in
+                ("DB_HOST", "DB_PORT", "DB_USER", "DB_PASS", "DB_NAME")}
+    if any(not value for value in settings.values()):
+        raise RuntimeError("dashboard database unavailable")
+    return mysql.connector.connect(
+        host=settings["DB_HOST"], port=int(settings["DB_PORT"]), user=settings["DB_USER"],
+        password=settings["DB_PASS"], database=settings["DB_NAME"], autocommit=False,
+    )
+
+
+def _write_membership(member_type, member_id, signup_at, promotion_days, expires_at, store_ids=None):
+    connection = None
+    cursor = None
+    signup_db = signup_at.replace(tzinfo=None) if signup_at is not None else None
+    expires_db = expires_at.replace(tzinfo=None) if expires_at is not None else None
+    try:
+        connection = _dashboard_db_connect()
+        cursor = connection.cursor()
+        if member_type == "business":
+            cursor.execute(
+                "SELECT business_account_id FROM business_accounts "
+                "WHERE business_account_id=%s LIMIT 1 FOR UPDATE",
+                (member_id,),
+            )
+            if not cursor.fetchone():
+                connection.rollback()
+                return 404, None
+            placeholders = ",".join(["%s"] * len(store_ids))
+            cursor.execute(
+                "SELECT so.store_public_id FROM store_ownerships AS so "
+                "JOIN business_accounts AS ba ON ba.business_account_id=so.business_account_id "
+                "WHERE so.business_account_id=%s AND so.status='ACTIVE' AND ba.status='ACTIVE' "
+                "AND so.store_public_id IN (" + placeholders + ") LIMIT 1 FOR UPDATE",
+                (member_id, *store_ids),
+            )
+            if not cursor.fetchone():
+                connection.rollback()
+                return 403, None
+            cursor.execute(
+                "INSERT INTO business_memberships "
+                "(business_account_id, signup_at, promotion_days, promotion_expires_at) "
+                "VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE "
+                "signup_at=VALUES(signup_at), promotion_days=VALUES(promotion_days), "
+                "promotion_expires_at=VALUES(promotion_expires_at)",
+                (member_id, signup_db, promotion_days, expires_db),
+            )
+        else:
+            cursor.execute(
+                "INSERT INTO consumer_memberships "
+                "(consumer_ref, signup_at, promotion_days, promotion_expires_at) "
+                "VALUES (%s, %s, %s, %s) ON DUPLICATE KEY UPDATE "
+                "signup_at=VALUES(signup_at), promotion_days=VALUES(promotion_days), "
+                "promotion_expires_at=VALUES(promotion_expires_at)",
+                (member_id, signup_db, promotion_days, expires_db),
+            )
+        connection.commit()
+        return 200, {
+            "memberType": member_type,
+            "memberId": member_id,
+            "signup_at": _membership_iso(signup_at),
+            "promotion_days": promotion_days,
+            "promotion_expires_at": _membership_iso(expires_at),
+        }
+    except Exception:
+        if connection is not None:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
 
 
 def _dashboard_admin_config():
@@ -129,7 +300,8 @@ def _dashboard_admin_config():
         raise RuntimeError("dashboard authentication unavailable") from None
     if iterations < 210000 or iterations > 2000000 or not salt or len(expected) != hashlib.sha256().digest_size:
         raise RuntimeError("dashboard authentication unavailable")
-    return secret, username, iterations, salt, expected, store_ids
+    write_allowlists = _dashboard_admin_write_allowlists(store_ids)
+    return secret, username, iterations, salt, expected, store_ids, write_allowlists
 
 
 def _normalize_dashboard_origin(origin):
@@ -199,12 +371,26 @@ def _dashboard_login_clear_failures(client_ip):
         _dashboard_login_failures.pop(client_ip, None)
 
 
-def _dashboard_issue_token(secret, store_ids, now=None):
+def _dashboard_issue_token(secret, store_ids, now=None, write_allowlists=None):
     issued_at = int(time.time() if now is None else now)
+    write_allowlists = write_allowlists or {
+        "membership_write_store_public_ids": [],
+        "membership_write_consumer_refs": [],
+        "wallet_write_store_public_ids": [],
+    }
+    scopes = ["coupon_aggregate:read"]
+    if (write_allowlists["membership_write_store_public_ids"]
+            or write_allowlists["membership_write_consumer_refs"]):
+        scopes.append("membership:write")
+    if write_allowlists["wallet_write_store_public_ids"]:
+        scopes.append("wallet:write")
     claims = {
         "role": "dashboard_admin",
-        "scope": ["coupon_aggregate:read"],
+        "scope": scopes,
         "store_public_ids": store_ids,
+        "membership_write_store_public_ids": write_allowlists["membership_write_store_public_ids"],
+        "membership_write_consumer_refs": write_allowlists["membership_write_consumer_refs"],
+        "wallet_write_store_public_ids": write_allowlists["wallet_write_store_public_ids"],
         "sub": "dashboard-admin",
         "iat": issued_at,
         "exp": issued_at + DASHBOARD_TOKEN_TTL_SECONDS,
@@ -239,7 +425,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Vary", "Origin")
                 if getattr(self, "command", "") == "OPTIONS":
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key")
                     self.send_header("Access-Control-Max-Age", "600")
         self.end_headers()
         self.wfile.write(body)
@@ -247,8 +433,64 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status, code, message):
         return self._send(status, {"code": code, "message": message})
 
+    def _register_membership(self, member_type, member_id):
+        try:
+            claims = _dashboard_bearer_claims(self.headers, "membership:write")
+        except RuntimeError:
+            return self._send(503, {"error": "auth_unavailable"})
+        except PermissionError:
+            return self._send(403, {"error": "forbidden"})
+        except Exception:
+            return self._send(401, {"error": "unauthorized"})
+
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", member_id):
+            return self._send(400, {"error": "invalid_request"})
+        if member_type == "business":
+            if len(member_id) > 36:
+                return self._send(400, {"error": "invalid_request"})
+            allowed_stores = claims.get("membership_write_store_public_ids")
+            if (not isinstance(allowed_stores, list)
+                    or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", item)
+                           for item in allowed_stores)
+                    or not allowed_stores):
+                return self._send(403, {"error": "forbidden"})
+        else:
+            consumer_refs = claims.get("membership_write_consumer_refs")
+            if (not isinstance(consumer_refs, list)
+                    or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", item)
+                           for item in consumer_refs)
+                    or member_id not in consumer_refs):
+                return self._send(403, {"error": "forbidden"})
+
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+            if content_length < 1 or content_length > DASHBOARD_MEMBERSHIP_MAX_BODY_BYTES:
+                return self._send(400, {"error": "invalid_request"})
+            signup_at, promotion_days, expires_at = _parse_membership_payload(self.rfile.read(content_length))
+        except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+            return self._send(400, {"error": "invalid_request"})
+
+        try:
+            status, dto = _write_membership(
+                member_type, member_id, signup_at, promotion_days, expires_at,
+                allowed_stores if member_type == "business" else None,
+            )
+        except Exception:
+            return self._send(503, {"error": "service_unavailable"})
+        if status == 404:
+            return self._send(404, {"error": "not_found"})
+        if status == 403:
+            return self._send(403, {"error": "forbidden"})
+        return self._send(200, dto)
+
     def do_POST(self):
         path = urlparse(self.path).path
+        business_membership = re.fullmatch(r"/api/v1/dashboard/memberships/business/([^/]+)", path)
+        consumer_membership = re.fullmatch(r"/api/v1/dashboard/memberships/consumer/([^/]+)", path)
+        if business_membership:
+            return self._register_membership("business", business_membership.group(1))
+        if consumer_membership:
+            return self._register_membership("consumer", consumer_membership.group(1))
         if path != DASHBOARD_LOGIN_PATH:
             return self._send(404, {"ok": False, "error": "not_found"})
         peer = self.client_address[0] if getattr(self, "client_address", None) else ""
@@ -271,7 +513,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
             return self._send(400, {"error": "invalid_request"})
         try:
-            secret, configured_username, iterations, salt, expected, store_ids = _dashboard_admin_config()
+            secret, configured_username, iterations, salt, expected, store_ids, write_allowlists = _dashboard_admin_config()
         except RuntimeError:
             return self._send(503, {"error": "auth_unavailable"})
         candidate = hashlib.pbkdf2_hmac(
@@ -283,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
             _dashboard_login_record_failure(peer)
             return self._send(401, {"error": "unauthorized"})
         _dashboard_login_clear_failures(peer)
-        return self._send(200, _dashboard_issue_token(secret, store_ids))
+        return self._send(200, _dashboard_issue_token(secret, store_ids, write_allowlists=write_allowlists))
 
     def do_OPTIONS(self):
         path = urlparse(self.path).path
@@ -297,7 +539,9 @@ class Handler(BaseHTTPRequestHandler):
             for item in self.headers.get("Access-Control-Request-Headers", "").split(",")
             if item.strip()
         }
-        if requested_method not in {"GET", "POST"} or requested_headers - {"authorization", "content-type"}:
+        if requested_method not in {"GET", "POST"} or requested_headers - {
+            "authorization", "content-type", "idempotency-key"
+        }:
             return self._send(403, {"error": "cors_request_not_allowed"})
         return self._send(200, {"ok": True})
 
