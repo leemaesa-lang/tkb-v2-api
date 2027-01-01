@@ -684,6 +684,193 @@ class DashboardApiTests(unittest.TestCase):
             env_path="/opt/tkb-v2/dashboard/.env",
         )
 
+    def _login(
+        self, username="dashboard-unit", password="unit-dashboard-password", *,
+        client_ip="127.0.0.1", clear_failures=True,
+    ):
+        if clear_failures:
+            self.api._dashboard_login_clear_failures("127.0.0.1")
+        body = json.dumps({"username": username, "password": password}).encode("utf-8")
+        handler = _handler(
+            self.api.Handler, self.api.DASHBOARD_LOGIN_PATH,
+            {"Content-Length": str(len(body)), "X-Forwarded-Proto": "https"}, body,
+        )
+        handler.client_address = (client_ip, 12345)
+        return handler
+
+    def _dashboard_auth_environment(self, password="unit-dashboard-password", stores="store-public-unit"):
+        return {
+            "DASHBOARD_JWT_SECRET": TEST_SECRET,
+            "DASHBOARD_ADMIN_USERNAME": "dashboard-unit",
+            "DASHBOARD_ADMIN_PASSWORD_HASH": _password_hash(password),
+            "DASHBOARD_ADMIN_STORE_PUBLIC_IDS": stores,
+        }
+
+    def test_admin_login_issues_short_lived_token_accepted_by_aggregate_route(self):
+        handler = self._login()
+        with patch.dict(os.environ, self._dashboard_auth_environment(), clear=False):
+            handler.do_POST()
+            status, response = handler.responses[0]
+            self.assertEqual(status, 200)
+            self.assertEqual(response["tokenType"], "Bearer")
+            self.assertEqual(response["expiresIn"], 900)
+            self.assertEqual(response["storePublicIds"], ["store-public-unit"])
+            self.assertNotIn("password", response)
+            claims = _decode_jwt_segment(response["accessToken"].split(".")[1])
+            self.assertEqual(claims["role"], "dashboard_admin")
+            self.assertEqual(claims["scope"], ["coupon_aggregate:read"])
+            self.assertEqual(claims["store_public_ids"], ["store-public-unit"])
+            self.assertEqual(claims["exp"] - claims["iat"], 900)
+            self.assertTrue(claims["jti"])
+            self.assertEqual(
+                self.api.dashboard_actor({"Authorization": "Bearer " + response["accessToken"]}),
+                {"store-public-unit"},
+            )
+            with patch.object(self.api.time, "time", return_value=claims["exp"]):
+                with self.assertRaises(ValueError):
+                    self.api.dashboard_actor({"Authorization": "Bearer " + response["accessToken"]})
+
+            aggregate = _handler(
+                self.api.Handler,
+                "/api/v1/dashboard/stores/store-public-unit/coupons/aggregate",
+                {"Authorization": "Bearer " + response["accessToken"]},
+            )
+            with patch.object(self.api, "query_ro", side_effect=[[['internal-ref']], []]) as query_ro:
+                aggregate.do_GET()
+        self.assertEqual(aggregate.responses[0][0], 200)
+        self.assertEqual(aggregate.responses[0][1], {"coupons": []})
+        self.assertEqual(query_ro.call_count, 2)
+
+    def test_admin_login_wrong_password_is_generic_and_never_queries_database(self):
+        handler = self._login(password="incorrect-password")
+        with patch.dict(os.environ, self._dashboard_auth_environment(), clear=False):
+            with patch.object(self.api, "query_ro") as query_ro:
+                handler.do_POST()
+        self.assertEqual(handler.responses[0], (401, {"error": "unauthorized"}))
+        query_ro.assert_not_called()
+
+        unknown_user = self._login(username="unknown-dashboard-user")
+        with patch.dict(os.environ, self._dashboard_auth_environment(), clear=False):
+            unknown_user.do_POST()
+        self.assertEqual(unknown_user.responses[0], handler.responses[0])
+
+    def test_admin_login_requires_loopback_https_proxy_before_credentials(self):
+        handler = self._login()
+        handler.client_address = ("192.0.2.10", 12345)
+        handler.headers.pop("X-Forwarded-Proto")
+        with patch.dict(os.environ, self._dashboard_auth_environment(), clear=False):
+            handler.do_POST()
+        self.assertEqual(handler.responses[0], (403, {"error": "secure_transport_required"}))
+
+    def test_admin_login_fails_closed_when_secret_or_allowlist_is_missing(self):
+        handler = self._login()
+        missing = {
+            "DASHBOARD_JWT_SECRET": "",
+            "DASHBOARD_ADMIN_USERNAME": "",
+            "DASHBOARD_ADMIN_PASSWORD_HASH": "",
+            "DASHBOARD_ADMIN_STORE_PUBLIC_IDS": "",
+        }
+        with patch.dict(os.environ, missing, clear=False):
+            handler.do_POST()
+        self.assertEqual(handler.responses[0], (503, {"error": "auth_unavailable"}))
+
+    def test_admin_login_rejects_invalid_payload_and_limits_repeated_failures(self):
+        malformed = _handler(
+            self.api.Handler, self.api.DASHBOARD_LOGIN_PATH,
+            {"Content-Length": "2", "X-Forwarded-Proto": "https"}, b"{}",
+        )
+        malformed.do_POST()
+        self.assertEqual(malformed.responses[0], (400, {"error": "invalid_request"}))
+
+        oversized = _handler(
+            self.api.Handler, self.api.DASHBOARD_LOGIN_PATH,
+            {"Content-Length": str(self.api.DASHBOARD_LOGIN_MAX_BODY_BYTES + 1),
+             "X-Forwarded-Proto": "https"}, b"{}",
+        )
+        oversized.do_POST()
+        self.assertEqual(oversized.responses[0], (400, {"error": "invalid_request"}))
+
+        self.api._dashboard_login_clear_failures("127.0.0.1")
+        with patch.dict(os.environ, self._dashboard_auth_environment(), clear=False):
+            for _ in range(self.api.DASHBOARD_LOGIN_MAX_FAILURES):
+                failed = self._login(password="incorrect-password", clear_failures=False)
+                failed.do_POST()
+                self.assertEqual(failed.responses[0][0], 401)
+            blocked = self._login(password="unit-dashboard-password", clear_failures=False)
+            blocked.do_POST()
+        self.assertEqual(blocked.responses[0], (429, {"error": "too_many_attempts"}))
+        self.api._dashboard_login_clear_failures("127.0.0.1")
+
+    def test_admin_login_allowlist_is_server_configured_and_not_client_supplied(self):
+        body = json.dumps({
+            "username": "dashboard-unit", "password": "unit-dashboard-password",
+            "store_public_ids": ["attacker-store"],
+        }).encode("utf-8")
+        handler = _handler(
+            self.api.Handler, self.api.DASHBOARD_LOGIN_PATH,
+            {"Content-Length": str(len(body)), "X-Forwarded-Proto": "https"}, body,
+        )
+        with patch.dict(os.environ, self._dashboard_auth_environment(stores="server-store"), clear=False):
+            handler.do_POST()
+        self.assertEqual(handler.responses[0][0], 400)
+
+    def test_dashboard_preview_cors_requires_exact_https_origin_and_restricts_preflight(self):
+        origin = "https://dashboard-preview.example.test"
+        preflight = _handler(
+            self.api.Handler,
+            "/api/v1/dashboard/auth/login",
+            {"Origin": origin, "Access-Control-Request-Method": "POST",
+             "Access-Control-Request-Headers": "content-type"},
+        )
+        preflight.command = "OPTIONS"
+        preflight.send_response = Mock()
+        preflight.send_header = Mock()
+        preflight.end_headers = Mock()
+        preflight._send = self.api.Handler._send.__get__(preflight, self.api.Handler)
+        with patch.dict(os.environ, {"DASHBOARD_ALLOWED_ORIGINS": origin}, clear=False):
+            preflight.do_OPTIONS()
+        self.assertEqual(preflight.send_response.call_args.args, (200,))
+        response_headers = {call.args[0]: call.args[1] for call in preflight.send_header.call_args_list}
+        self.assertEqual(response_headers["Access-Control-Allow-Origin"], origin)
+        self.assertEqual(response_headers["Access-Control-Allow-Methods"], "GET, POST, OPTIONS")
+        self.assertEqual(response_headers["Access-Control-Allow-Headers"], "Authorization, Content-Type")
+        self.assertEqual(response_headers["Vary"], "Origin")
+
+        denied = _handler(
+            self.api.Handler,
+            "/api/v1/dashboard/auth/login",
+            {"Origin": "https://attacker.example.test", "Access-Control-Request-Method": "POST"},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_ALLOWED_ORIGINS": origin}, clear=False):
+            denied.do_OPTIONS()
+        self.assertEqual(denied.responses[0], (403, {"error": "cors_origin_not_allowed"}))
+
+        insecure = _handler(
+            self.api.Handler,
+            "/api/v1/dashboard/auth/login",
+            {"Origin": "http://dashboard-preview.example.test", "Access-Control-Request-Method": "POST"},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_ALLOWED_ORIGINS": "http://dashboard-preview.example.test"}, clear=False):
+            insecure.do_OPTIONS()
+        self.assertEqual(insecure.responses[0], (403, {"error": "cors_origin_not_allowed"}))
+
+    def test_admin_token_cannot_access_store_outside_configured_allowlist(self):
+        handler = self._login()
+        with patch.dict(os.environ, self._dashboard_auth_environment(stores="other-store"), clear=False):
+            handler.do_POST()
+            token = handler.responses[0][1]["accessToken"]
+            aggregate = _handler(
+                self.api.Handler,
+                "/api/v1/dashboard/stores/store-public-unit/coupons/aggregate",
+                {"Authorization": "Bearer " + token},
+            )
+            with patch.object(self.api, "query_ro") as query_ro:
+                aggregate.do_GET()
+        self.assertEqual(aggregate.responses[0], (404, {
+            "code": "NOT_FOUND", "message": "매장을 찾을 수 없습니다."
+        }))
+        query_ro.assert_not_called()
+
     def test_health_counts_active_regions_read_only(self):
         handler = _handler(self.api.Handler, "/health")
         with patch.object(self.api, "query_ro", return_value=[["17"]]) as query_ro:
