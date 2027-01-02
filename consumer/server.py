@@ -387,6 +387,138 @@ def _valid_profile_photo(content_type, photo_bytes):
     return False
 
 
+def expand_region_filter(region_codes):
+    if (not isinstance(region_codes, list) or not region_codes or len(region_codes) > 4000
+            or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{10}", code) for code in region_codes)
+            or len(set(region_codes)) != len(region_codes)):
+        raise ValueError("invalid region filter")
+    # Keep the filter fail-closed: only explicit, canonical administrative-dong codes match.
+    return sorted(region_codes)
+
+
+def _notification_region_codes(value):
+    if isinstance(value, (bytes, bytearray)):
+        value = bytes(value).decode("utf-8")
+    if isinstance(value, str):
+        value = json.loads(value)
+    if not isinstance(value, list):
+        return []
+    return [code for code in value if isinstance(code, str) and re.fullmatch(r"[0-9]{10}", code)]
+
+
+def _consumer_notifications_get(handler, query, consumer_ref):
+    params = parse_qs(query, keep_blank_values=True)
+    if (set(params) != {"region_codes"} or len(params["region_codes"]) != 1):
+        return handler.send_json(400, {"error": "invalid_region_filter"})
+    try:
+        regions = expand_region_filter(params["region_codes"][0].split(","))
+    except ValueError:
+        return handler.send_json(400, {"error": "invalid_region_filter"})
+    conn = None
+    cur = None
+    try:
+        conn = db()
+        cur = conn.cursor(dictionary=True)
+        cur.execute("DELETE FROM coupon_notification_events WHERE expires_at <= UTC_TIMESTAMP(6)")
+        cur.execute(
+            "SELECT e.event_uuid, e.coupon_public_id, e.title, e.body, e.created_at, "
+            "e.expires_at, e.target_region_codes "
+            "FROM coupon_notification_events e WHERE e.starts_at <= UTC_TIMESTAMP(6) "
+            "AND e.expires_at > UTC_TIMESTAMP(6) AND NOT EXISTS ("
+            "SELECT 1 FROM coupon_notification_receipts r "
+            "WHERE r.event_uuid=e.event_uuid AND r.consumer_ref=%s "
+            "AND r.disposition IN ('opened','deleted')) ORDER BY e.created_at DESC",
+            (consumer_ref,),
+        )
+        notifications = []
+        for row in cur.fetchall():
+            try:
+                target_codes = _notification_region_codes(row.get("target_region_codes"))
+            except (ValueError, TypeError, UnicodeDecodeError):
+                continue
+            if not set(regions).intersection(target_codes):
+                continue
+            notifications.append({
+                "id": str(row["event_uuid"]),
+                "couponPublicId": str(row["coupon_public_id"]),
+                "kind": "coupon",
+                "title": row["title"],
+                "body": row["body"],
+                "createdAt": row["created_at"],
+                "expiresAt": row["expires_at"],
+            })
+        conn.commit()
+        return handler.send_json(200, {"notifications": notifications, "unreadCount": len(notifications)})
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return handler.send_json(503, {"error": "service_unavailable"})
+    finally:
+        if cur:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _consumer_notification_receipt(handler, consumer_ref, event_uuid, disposition):
+    if not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", event_uuid):
+        return handler.send_json(404, {"error": "not_found"})
+    conn = None
+    cur = None
+    try:
+        conn = db()
+        cur = conn.cursor(dictionary=True)
+        cur.execute(
+            "SELECT event_uuid, coupon_public_id FROM coupon_notification_events "
+            "WHERE event_uuid=%s AND starts_at<=UTC_TIMESTAMP(6) "
+            "AND expires_at>UTC_TIMESTAMP(6) LIMIT 1 FOR UPDATE",
+            (event_uuid,),
+        )
+        event = cur.fetchone()
+        if not event:
+            conn.rollback()
+            return handler.send_json(404, {"error": "not_found"})
+        cur.execute(
+            "INSERT INTO coupon_notification_receipts (event_uuid, consumer_ref, disposition) "
+            "VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE "
+            "disposition=IF(disposition='opened','opened',VALUES(disposition))",
+            (event_uuid, consumer_ref, disposition),
+        )
+        conn.commit()
+        if disposition == "opened":
+            return handler.send_json(200, {
+                "opened": True, "couponPublicId": str(event["coupon_public_id"]),
+            })
+        return handler.send_json(200, {"deleted": True})
+    except Exception:
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        return handler.send_json(503, {"error": "service_unavailable"})
+    finally:
+        if cur:
+            try:
+                cur.close()
+            except Exception:
+                pass
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, code, data):
         body = json.dumps(data, ensure_ascii=False, default=str).encode()
@@ -592,6 +724,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 conn.rollback(); self.send_json(500, {"error": "internal_error"})
             finally: conn.close()
+        if path == "/api/v1/consumer/notifications":
+            try:
+                consumer_ref = actor(self)
+            except Exception:
+                return self.send_json(401, {"error": "unauthorized"})
+            return _consumer_notifications_get(self, parsed_url.query, consumer_ref)
         try: consumer_ref = _request_actor(self)
         except InternalGuestUnavailable: return self.send_json(503, {"error": "guest_unavailable"})
         except Exception: return self.send_json(401, {"error": "unauthorized"})
@@ -834,7 +972,58 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception: pass
 
     def do_DELETE(self):
-        if urlparse(self.path).path != "/api/v1/me/profile/photo":
+        path = urlparse(self.path).path
+        notification_item = re.fullmatch(
+            r"/api/v1/consumer/notifications/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})",
+            path,
+        )
+        if notification_item:
+            try:
+                consumer_ref = actor(self)
+            except Exception:
+                return self.send_json(401, {"error": "unauthorized"})
+            return _consumer_notification_receipt(
+                self, consumer_ref, notification_item.group(1), "deleted",
+            )
+        if path == "/api/v1/consumer/notifications":
+            try:
+                consumer_ref = actor(self)
+            except Exception:
+                return self.send_json(401, {"error": "unauthorized"})
+            conn = None
+            cur = None
+            try:
+                conn = db()
+                cur = conn.cursor()
+                cur.execute("DELETE FROM coupon_notification_events WHERE expires_at <= UTC_TIMESTAMP(6)")
+                cur.execute(
+                    "INSERT INTO coupon_notification_receipts (event_uuid, consumer_ref, disposition) "
+                    "SELECT e.event_uuid, %s, 'deleted' FROM coupon_notification_events e "
+                    "WHERE e.starts_at<=UTC_TIMESTAMP(6) AND e.expires_at>UTC_TIMESTAMP(6) "
+                    "ON DUPLICATE KEY UPDATE disposition=IF(disposition='opened','opened','deleted')",
+                    (consumer_ref,),
+                )
+                conn.commit()
+                return self.send_json(200, {"deleted": True})
+            except Exception:
+                if conn:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                return self.send_json(503, {"error": "service_unavailable"})
+            finally:
+                if cur:
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+                if conn:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+        if path != "/api/v1/me/profile/photo":
             return self.send_json(404, {"error": "not_found"})
         try: consumer_ref = actor(self)
         except Exception: return self.send_json(401, {"error": "unauthorized"})
@@ -906,6 +1095,18 @@ class Handler(BaseHTTPRequestHandler):
                     peer not in {"127.0.0.1", "::1"} or forwarded_proto != "https"):
                 return self.send_json(403, {"error": "secure_transport_required"})
             return self.login()
+        notification_open = re.fullmatch(
+            r"/api/v1/consumer/notifications/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})/open",
+            path,
+        )
+        if notification_open:
+            try:
+                consumer_ref = actor(self)
+            except Exception:
+                return self.send_json(401, {"error": "unauthorized"})
+            return _consumer_notification_receipt(
+                self, consumer_ref, notification_open.group(1), "opened",
+            )
         try: consumer_ref = _request_actor(self)
         except InternalGuestUnavailable: return self.send_json(503, {"error": "guest_unavailable"})
         except Exception: return self.send_json(401, {"error": "unauthorized"})

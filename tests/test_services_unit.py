@@ -2372,7 +2372,11 @@ class DashboardApiTests(unittest.TestCase):
             self.assertNotIn("password", response)
             claims = _decode_jwt_segment(response["accessToken"].split(".")[1])
             self.assertEqual(claims["role"], "dashboard_admin")
-            self.assertEqual(claims["scope"], ["coupon_aggregate:read"])
+            self.assertEqual(claims["scope"], [
+                "coupon_aggregate:read",
+                "notification_events:read",
+                "notification_events:write",
+            ])
             self.assertEqual(claims["store_public_ids"], ["store-public-unit"])
             self.assertEqual(claims["exp"] - claims["iat"], 900)
             self.assertTrue(claims["jti"])

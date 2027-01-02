@@ -276,8 +276,13 @@ def _dashboard_actor(handler):
     read_stores = claims.get("wallet_read_store_public_ids")
     if not isinstance(read_stores, list) or any(not isinstance(item, str) for item in read_stores):
         read_stores = []
+    store_ids = claims.get("store_public_ids")
+    if not isinstance(store_ids, list) or any(not isinstance(item, str) for item in store_ids):
+        store_ids = []
     return {
         "scopes": set(scopes),
+        "store_public_ids": set(store_ids),
+        "sub": claims.get("sub"),
         "wallet_read_stores": set(read_stores),
         "wallet_write_stores": set(write_stores),
     }
@@ -310,6 +315,25 @@ def _clean_datetime(value):
     if parsed.tzinfo is not None:
         parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
     return parsed
+
+
+_NOTIFICATION_ISO8601 = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _notification_datetime(value):
+    if not isinstance(value, str) or len(value) > 40 or not _NOTIFICATION_ISO8601.fullmatch(value):
+        raise ValueError("timezone-qualified ISO-8601 timestamp required")
+    return _clean_datetime(value)
+
+
+def _notification_iso(value):
+    if hasattr(value, "isoformat"):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.isoformat(timespec="microseconds").rstrip("0").rstrip(".") + "Z"
+    return str(value)
 
 
 def _date_value(value):
@@ -1030,6 +1054,395 @@ class Handler(BaseHTTPRequestHandler):
             if conn:
                 conn.rollback()
             return self.error(503, "SERVICE_UNAVAILABLE", "프로필 사진을 삭제할 수 없습니다.")
+
+    def _campaign_dto(self, row):
+        target_codes = row["target_region_codes"]
+        metadata = row["campaign_json"]
+        if isinstance(target_codes, str):
+            target_codes = json.loads(target_codes)
+        if isinstance(metadata, str):
+            metadata = json.loads(metadata)
+        if not isinstance(metadata, dict) or not isinstance(target_codes, list):
+            raise ValueError("invalid campaign JSON")
+        return {
+            "id": str(row["campaign_public_id"]),
+            "storePublicId": row["store_public_id"],
+            "kind": row["kind"],
+            "title": row["title"],
+            "status": row["status"],
+            "targetRegionCodes": target_codes,
+            "createdAt": _date_value(row["created_at"]),
+            "metadata": metadata,
+        }
+
+    def _validated_campaign(self, body):
+        allowed = {"kind", "title", "status", "targetRegionCodes", "metadata"}
+        if set(body) - allowed:
+            return None
+        kind = body.get("kind")
+        title = body.get("title")
+        status = body.get("status", "off")
+        codes = body.get("targetRegionCodes")
+        metadata = body.get("metadata", {})
+        if (kind not in {"JOB", "EXPERIENCE"} or not isinstance(title, str)
+                or not 1 <= len(title.strip()) <= 120
+                or status not in {"published", "off"}
+                or not isinstance(codes, list) or not 1 <= len(codes) <= 4000
+                or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{10}", code) for code in codes)
+                or len(set(codes)) != len(codes) or not isinstance(metadata, dict)):
+            return None
+
+        forbidden_coordinate_keys = {
+            "lat", "latitude", "lng", "lon", "longitude", "coordinates", "gps", "geolocation"
+        }
+
+        def has_coordinates(value):
+            if isinstance(value, dict):
+                return any(str(key).casefold() in forbidden_coordinate_keys or has_coordinates(item)
+                           for key, item in value.items())
+            if isinstance(value, list):
+                return any(has_coordinates(item) for item in value)
+            return False
+
+        if has_coordinates(metadata):
+            return None
+        return {
+            "kind": kind,
+            "title": title.strip(),
+            "status": status,
+            "target_region_codes": codes,
+            "metadata": metadata,
+        }
+
+    def _campaign_collection(self, method, store_public_id, body=None, account_id=None):
+        if account_id is None:
+            account_id = self._actor()
+        if account_id is None:
+            return
+        validated = self._validated_campaign(body) if method == "POST" else None
+        if method == "POST" and validated is None:
+            return self.error(400, "INVALID_REQUEST", "캠페인 정보를 확인해 주세요.")
+        key = None
+        if method == "POST":
+            key = self.headers.get("Idempotency-Key", "")
+            if not isinstance(key, str) or not key.strip() or len(key.strip()) > 128:
+                return self.error(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key 헤더가 필요합니다.")
+            key = key.strip()
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            store = self._owned_store(cursor, account_id, store_public_id, lock=method == "POST")
+            if not store:
+                conn.rollback()
+                return self.error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
+            if method == "GET":
+                cursor.execute(
+                    "SELECT campaign_public_id, store_public_id, kind, title, status, "
+                    "target_region_codes, campaign_json, created_at FROM business_campaigns "
+                    "WHERE store_public_id = %s ORDER BY created_at DESC, campaign_public_id",
+                    (store_public_id,),
+                )
+                campaigns = [self._campaign_dto(row) for row in cursor.fetchall()]
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, {"campaigns": campaigns})
+
+            cursor.execute(
+                "SELECT campaign_public_id, store_public_id, kind, title, status, "
+                "target_region_codes, campaign_json, created_at FROM business_campaigns "
+                "WHERE store_public_id = %s AND idempotency_key = %s FOR UPDATE",
+                (store_public_id, key),
+            )
+            prior = cursor.fetchone()
+            if prior:
+                prior_dto = self._campaign_dto(prior)
+                same = (prior_dto["kind"] == validated["kind"]
+                        and prior_dto["title"] == validated["title"]
+                        and prior_dto["status"] == validated["status"]
+                        and prior_dto["targetRegionCodes"] == validated["target_region_codes"]
+                        and prior_dto["metadata"] == validated["metadata"])
+                if not same:
+                    conn.rollback()
+                    return self.error(409, "CONFLICT", "Idempotency-Key가 다른 요청에 사용되었습니다.")
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, {"campaign": prior_dto})
+
+            campaign_id = str(uuid.uuid4())
+            cursor.execute(
+                "INSERT INTO business_campaigns (campaign_public_id, store_public_id, kind, status, title, "
+                "target_region_codes, campaign_json, idempotency_key) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                (campaign_id, store_public_id, validated["kind"], validated["status"], validated["title"],
+                 json.dumps(validated["target_region_codes"], separators=(",", ":")),
+                 json.dumps(validated["metadata"], ensure_ascii=False, separators=(",", ":")), key),
+            )
+            cursor.execute(
+                "SELECT campaign_public_id, store_public_id, kind, title, status, target_region_codes, "
+                "campaign_json, created_at FROM business_campaigns WHERE campaign_public_id = %s",
+                (campaign_id,),
+            )
+            created = self._campaign_dto(cursor.fetchone())
+            cursor.close()
+            conn.commit()
+            return self.send_json(201, {"campaign": created})
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.error(503, "SERVICE_UNAVAILABLE", "캠페인을 처리할 수 없습니다.")
+        finally:
+            if conn:
+                conn.close()
+
+    def _campaign_item(self, method, store_public_id, campaign_public_id, body=None, account_id=None):
+        if account_id is None:
+            account_id = self._actor()
+        if account_id is None:
+            return
+        if method == "PUT" and isinstance(body, dict) and body.get("status") == "ended":
+            return self.error(409, "CONFLICT", "종료된 캠페인 상태는 직접 설정할 수 없습니다.")
+        validated = self._validated_campaign(body) if method == "PUT" else None
+        if method == "PUT" and validated is None:
+            return self.error(400, "INVALID_REQUEST", "캠페인 정보를 확인해 주세요.")
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            store = self._owned_store(cursor, account_id, store_public_id, lock=True)
+            if not store:
+                conn.rollback()
+                return self.error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
+            cursor.execute(
+                "SELECT campaign_public_id, store_public_id, kind, title, status, target_region_codes, "
+                "campaign_json, created_at FROM business_campaigns "
+                "WHERE campaign_public_id = %s AND store_public_id = %s FOR UPDATE",
+                (campaign_public_id, store_public_id),
+            )
+            current = cursor.fetchone()
+            if not current:
+                conn.rollback()
+                return self.error(404, "NOT_FOUND", "캠페인을 찾을 수 없습니다.")
+            if current["status"] == "ended":
+                conn.rollback()
+                return self.error(409, "CONFLICT", "종료된 캠페인은 변경할 수 없습니다.")
+            if method == "DELETE":
+                if current["status"] != "off":
+                    cursor.execute(
+                        "UPDATE business_campaigns SET status = 'off' WHERE campaign_public_id = %s "
+                        "AND store_public_id = %s AND status <> 'ended'",
+                        (campaign_public_id, store_public_id),
+                    )
+                conn.commit()
+                return self.send_json(200, {"id": str(current["campaign_public_id"]), "status": "off"})
+            cursor.execute(
+                "UPDATE business_campaigns SET kind = %s, title = %s, status = %s, "
+                "target_region_codes = %s, campaign_json = %s "
+                "WHERE campaign_public_id = %s AND store_public_id = %s AND status <> 'ended'",
+                (validated["kind"], validated["title"], validated["status"],
+                 json.dumps(validated["target_region_codes"], separators=(",", ":")),
+                 json.dumps(validated["metadata"], ensure_ascii=False, separators=(",", ":")),
+                 campaign_public_id, store_public_id),
+            )
+            cursor.execute(
+                "SELECT campaign_public_id, store_public_id, kind, title, status, target_region_codes, "
+                "campaign_json, created_at FROM business_campaigns "
+                "WHERE campaign_public_id = %s AND store_public_id = %s",
+                (campaign_public_id, store_public_id),
+            )
+            updated = self._campaign_dto(cursor.fetchone())
+            cursor.close()
+            conn.commit()
+            return self.send_json(200, {"campaign": updated})
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.error(503, "SERVICE_UNAVAILABLE", "캠페인을 처리할 수 없습니다.")
+        finally:
+            if conn:
+                conn.close()
+
+    def _dashboard_notification_auth(self, scope):
+        try:
+            dashboard = _dashboard_actor(self)
+        except RuntimeError:
+            self.error(503, "SERVICE_UNAVAILABLE", "인증 서비스를 사용할 수 없습니다.")
+            return None
+        except Exception:
+            self.error(401, "UNAUTHORIZED", "인증이 필요합니다.")
+            return None
+        if scope not in dashboard["scopes"] or not dashboard["store_public_ids"]:
+            self.error(403, "FORBIDDEN", "알림 이벤트에 대한 권한이 없습니다.")
+            return None
+        return dashboard
+
+    @staticmethod
+    def _notification_event_dto(row):
+        return {
+            "id": str(row["event_uuid"]),
+            "storePublicId": str(row["store_public_id"]),
+            "couponPublicId": str(row["coupon_public_id"]),
+            "title": row["title"],
+            "body": row["body"],
+            "startsAt": _notification_iso(row["starts_at"]),
+            "expiresAt": _notification_iso(row["expires_at"]),
+            "createdAt": _notification_iso(row["created_at"]),
+        }
+
+    def _dashboard_notification_events(self, method, body=None):
+        required_scope = "notification_events:write" if method == "POST" else "notification_events:read"
+        dashboard = self._dashboard_notification_auth(required_scope)
+        if dashboard is None:
+            return
+
+        validated = None
+        key = None
+        if method == "POST":
+            if body is None:
+                body = self._body()
+                if body is None:
+                    return
+            if not isinstance(body, dict) or set(body) != {
+                "storePublicId", "couponPublicId", "title", "body", "startsAt", "expiresAt"
+            }:
+                return self.error(400, "INVALID_REQUEST", "알림 이벤트 정보를 확인해 주세요.")
+            store_id, coupon_id = body["storePublicId"], body["couponPublicId"]
+            title, message = body["title"], body["body"]
+            if (not isinstance(store_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", store_id)
+                    or not isinstance(coupon_id, str) or not 1 <= len(coupon_id) <= 191 or "/" in coupon_id
+                    or not isinstance(title, str) or title != title.strip() or not 1 <= len(title) <= 120
+                    or any(ord(char) < 32 or ord(char) == 127 for char in title)
+                    or not isinstance(message, str) or message != message.strip() or not 1 <= len(message) <= 4000
+                    or any((ord(char) < 32 and char not in "\n\t") or ord(char) == 127 for char in message)):
+                return self.error(400, "INVALID_REQUEST", "알림 이벤트 정보를 확인해 주세요.")
+            if store_id not in dashboard["store_public_ids"]:
+                return self.error(403, "FORBIDDEN", "해당 매장 알림 이벤트에 대한 권한이 없습니다.")
+            try:
+                title.encode("utf-8")
+                message.encode("utf-8")
+                starts_at = _notification_datetime(body["startsAt"])
+                expires_at = _notification_datetime(body["expiresAt"])
+            except (UnicodeEncodeError, ValueError, TypeError):
+                return self.error(400, "INVALID_REQUEST", "알림 기간은 시간대가 포함된 ISO-8601 형식이어야 합니다.")
+            if starts_at >= expires_at:
+                return self.error(400, "INVALID_REQUEST", "알림 시작 시각은 만료 시각보다 빨라야 합니다.")
+            key = self.headers.get("Idempotency-Key", "")
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", key):
+                return self.error(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key 헤더가 필요합니다.")
+            validated = (store_id, coupon_id, title, message, starts_at, expires_at)
+
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute("DELETE FROM coupon_notification_events WHERE expires_at <= UTC_TIMESTAMP(6)")
+            if method == "GET":
+                allowed = sorted(dashboard["store_public_ids"])
+                placeholders = ",".join(["%s"] * len(allowed))
+                cursor.execute(
+                    "SELECT event_uuid, store_public_id, coupon_public_id, title, body, starts_at, expires_at, created_at "
+                    "FROM coupon_notification_events WHERE store_public_id IN (" + placeholders + ") "
+                    "AND expires_at > UTC_TIMESTAMP(6) ORDER BY created_at DESC, event_uuid",
+                    tuple(allowed),
+                )
+                events = [self._notification_event_dto(row) for row in cursor.fetchall()]
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, {"events": events})
+
+            store_id, coupon_id, title, message, starts_at, expires_at = validated
+            cursor.execute(
+                "SELECT event_uuid, store_public_id, coupon_public_id, title, body, starts_at, expires_at, created_at "
+                "FROM coupon_notification_events WHERE idempotency_key=%s FOR UPDATE",
+                (key,),
+            )
+            prior = cursor.fetchone()
+            if prior:
+                same = (
+                    prior["store_public_id"] == store_id and prior["coupon_public_id"] == coupon_id
+                    and prior["title"] == title and prior["body"] == message
+                    and _clean_datetime(prior["starts_at"].isoformat() if hasattr(prior["starts_at"], "isoformat") else str(prior["starts_at"])) == starts_at
+                    and _clean_datetime(prior["expires_at"].isoformat() if hasattr(prior["expires_at"], "isoformat") else str(prior["expires_at"])) == expires_at
+                )
+                if not same:
+                    conn.rollback()
+                    return self.error(409, "CONFLICT", "Idempotency-Key가 다른 요청에 사용되었습니다.")
+                event = self._notification_event_dto(prior)
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, {"event": event})
+
+            cursor.execute(
+                "SELECT coupon_public_id, expires_at, target_region_codes FROM coupons "
+                "WHERE coupon_public_id=%s AND store_public_id=%s AND status='published' LIMIT 1 FOR UPDATE",
+                (coupon_id, store_id),
+            )
+            coupon = cursor.fetchone()
+            if not coupon:
+                conn.rollback()
+                return self.error(404, "NOT_FOUND", "발행된 매장 쿠폰을 찾을 수 없습니다.")
+            coupon_expires = coupon["expires_at"]
+            if hasattr(coupon_expires, "tzinfo") and coupon_expires.tzinfo is not None:
+                coupon_expires = coupon_expires.astimezone(timezone.utc).replace(tzinfo=None)
+            if expires_at > coupon_expires:
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "알림 만료 시각은 쿠폰 만료 시각보다 늦을 수 없습니다.")
+            target_codes = coupon.get("target_region_codes")
+            if isinstance(target_codes, (bytes, bytearray)):
+                target_codes = bytes(target_codes).decode("utf-8")
+            if isinstance(target_codes, str):
+                target_codes = json.loads(target_codes)
+            if target_codes is None:
+                target_codes = []
+            if (not isinstance(target_codes, list) or len(target_codes) > 4000
+                    or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{10}", code) for code in target_codes)
+                    or len(set(target_codes)) != len(target_codes)):
+                conn.rollback()
+                return self.error(503, "SERVICE_UNAVAILABLE", "쿠폰 지역 정보를 확인할 수 없습니다.")
+
+            event_uuid = str(uuid.uuid4())
+            created_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            cursor.execute(
+                "INSERT INTO coupon_notification_events "
+                "(event_uuid, store_public_id, coupon_public_id, title, body, starts_at, expires_at, "
+                "target_region_codes, idempotency_key, created_by) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (event_uuid, store_id, coupon_id, title, message, starts_at, expires_at,
+                 json.dumps(target_codes, separators=(",", ":")), key,
+                 str(dashboard.get("sub") or "dashboard-admin")),
+            )
+            event = {
+                "id": event_uuid, "storePublicId": store_id, "couponPublicId": coupon_id,
+                "title": title, "body": message, "startsAt": _notification_iso(starts_at),
+                "expiresAt": _notification_iso(expires_at), "createdAt": _notification_iso(created_at),
+            }
+            cursor.close()
+            conn.commit()
+            return self.send_json(201, {"event": event})
+        except Exception as exc:
+            if conn:
+                conn.rollback()
+            if method == "POST" and getattr(exc, "errno", None) == 1062:
+                try:
+                    cursor = conn.cursor(dictionary=True)
+                    cursor.execute(
+                        "SELECT event_uuid, store_public_id, coupon_public_id, title, body, starts_at, expires_at, created_at "
+                        "FROM coupon_notification_events WHERE idempotency_key=%s",
+                        (key,),
+                    )
+                    raced = cursor.fetchone()
+                    if raced:
+                        same = (raced["store_public_id"] == validated[0] and raced["coupon_public_id"] == validated[1]
+                                and raced["title"] == validated[2] and raced["body"] == validated[3]
+                                and _clean_datetime(str(raced["starts_at"])) == validated[4]
+                                and _clean_datetime(str(raced["expires_at"])) == validated[5])
+                        if same:
+                            event = self._notification_event_dto(raced)
+                            conn.commit()
+                            return self.send_json(200, {"event": event})
+                        return self.error(409, "CONFLICT", "Idempotency-Key가 다른 요청에 사용되었습니다.")
+                except Exception:
+                    pass
+            return self.error(503, "SERVICE_UNAVAILABLE", "알림 이벤트를 처리할 수 없습니다.")
         finally:
             if conn:
                 conn.close()
@@ -1139,6 +1552,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/v1/business/account/profile/photo":
             return self._get_business_profile_photo()
+
+        campaign_collection_match = re.fullmatch(r"/api/v1/business/stores/([^/]+)/campaigns", path)
+        if campaign_collection_match:
+            return self._campaign_collection("GET", campaign_collection_match.group(1))
         wallet_lots_match = re.fullmatch(
             r"/api/v1/dashboard/stores/([^/]+)/wallet/lots", path
         )
@@ -1410,6 +1827,19 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/v1/business/account/profile/photo":
             return self._put_business_profile_photo()
+
+        campaign_match = re.fullmatch(
+            r"/api/v1/business/stores/([^/]+)/campaigns/([^/]+)", path
+        )
+        if campaign_match:
+            account_id = self._actor()
+            if account_id is None:
+                return
+            body = self._body()
+            if body is None:
+                return
+            return self._campaign_item("PUT", campaign_match.group(1), campaign_match.group(2), body,
+                                       account_id=account_id)
         profile_match = re.fullmatch(r"/api/v1/business/stores/([^/]+)/profile", path)
         if not profile_match:
             return self.send_json(404, {"error": "not_found"})
@@ -1440,6 +1870,16 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/v1/business/auth/register":
             return self._business_account_registration()
+
+        campaign_match = re.fullmatch(r"/api/v1/business/stores/([^/]+)/campaigns", path)
+        if campaign_match:
+            account_id = self._actor()
+            if account_id is None:
+                return
+            body = self._body()
+            if body is None:
+                return
+            return self._campaign_collection("POST", campaign_match.group(1), body, account_id=account_id)
         if path == STAGING_GUEST_PATH:
             if not _staging_guest_request_allowed(self):
                 return self.error(403, "GUEST_UNAVAILABLE", "스테이징 게스트 기능을 사용할 수 없습니다.")
@@ -1990,6 +2430,7 @@ class Handler(BaseHTTPRequestHandler):
             if conn:
                 conn.close()
 
+
     def _auth_or_account_post(self, path):
         if path == "/api/v1/business/auth/login":
             return self._login()
@@ -2454,6 +2895,11 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/v1/business/account/profile/photo":
             return self._delete_business_profile_photo()
+        campaign_match = re.fullmatch(
+            r"/api/v1/business/stores/([^/]+)/campaigns/([^/]+)", path
+        )
+        if campaign_match:
+            return self._campaign_item("DELETE", campaign_match.group(1), campaign_match.group(2))
         return self.send_json(404, {"error": "not_found"})
 
 

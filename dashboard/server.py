@@ -1,4 +1,4 @@
-import base64, hashlib, hmac, ipaddress, json, os, re, secrets, subprocess, threading, time
+import base64, hashlib, hmac, ipaddress, json, os, re, secrets, subprocess, threading, time, uuid
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -21,6 +21,8 @@ DASHBOARD_LOGIN_MAX_BODY_BYTES = 4096
 DASHBOARD_MEMBERSHIP_MAX_BODY_BYTES = 8192
 MEMBER_DIRECTORY_KINDS = {"consumer", "business", "partner"}
 MEMBER_DIRECTORY_MAX_PAGE_SIZE = 100
+
+DASHBOARD_NOTIFICATION_MAX_BODY_BYTES = 8192
 _dashboard_login_failures = {}
 _dashboard_login_lock = threading.Lock()
 
@@ -84,6 +86,32 @@ def query_ro(sql):
 def _sql_text(value):
     encoded = str(value).encode("utf-8").hex()
     return "CONVERT(X'" + encoded + "' USING utf8mb4) COLLATE utf8mb4_unicode_ci"
+
+
+_NOTIFICATION_ISO8601 = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+
+def _clean_datetime(value):
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
+    return parsed
+
+
+def _notification_datetime(value):
+    if not isinstance(value, str) or len(value) > 40 or not _NOTIFICATION_ISO8601.fullmatch(value):
+        raise ValueError("timezone-qualified ISO-8601 timestamp required")
+    return _clean_datetime(value)
+
+
+def _notification_iso(value):
+    if hasattr(value, "isoformat"):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.isoformat(timespec="microseconds").rstrip("0").rstrip(".") + "Z"
+    return str(value)
 
 
 def business_actor(headers):
@@ -581,7 +609,7 @@ def _dashboard_issue_token(secret, store_ids, now=None, write_allowlists=None):
         "wallet_read_store_public_ids": [],
         "member_directory_kinds": [],
     }
-    scopes = ["coupon_aggregate:read"]
+    scopes = ["coupon_aggregate:read", "notification_events:read", "notification_events:write"]
     if write_allowlists["membership_read_store_public_ids"]:
         scopes.append("membership:read")
     if (write_allowlists["membership_write_store_public_ids"]
@@ -723,6 +751,207 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, status, code, message):
         return self._send(status, {"code": code, "message": message})
 
+    def _notification_auth(self, scope):
+        try:
+            claims = _dashboard_bearer_claims(self.headers, scope)
+        except RuntimeError:
+            self._error(503, "SERVICE_UNAVAILABLE", "인증 서비스를 사용할 수 없습니다.")
+            return None
+        except PermissionError:
+            self._error(403, "FORBIDDEN", "알림 이벤트에 대한 권한이 없습니다.")
+            return None
+        except Exception:
+            self._error(401, "UNAUTHORIZED", "인증이 필요합니다.")
+            return None
+        stores = claims.get("store_public_ids")
+        if (not isinstance(stores, list) or not stores or len(stores) > 1000
+                or any(not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", item)
+                       for item in stores)
+                or len(set(stores)) != len(stores)):
+            self._error(401, "UNAUTHORIZED", "인증 범위를 확인할 수 없습니다.")
+            return None
+        return claims
+
+    @staticmethod
+    def _notification_event_dto(row):
+        return {
+            "id": str(row["event_uuid"]),
+            "storePublicId": str(row["store_public_id"]),
+            "couponPublicId": str(row["coupon_public_id"]),
+            "title": row["title"],
+            "body": row["body"],
+            "startsAt": _notification_iso(row["starts_at"]),
+            "expiresAt": _notification_iso(row["expires_at"]),
+            "createdAt": _notification_iso(row["created_at"]),
+        }
+
+    def _dashboard_notification_events(self, method):
+        claims = self._notification_auth(
+            "notification_events:write" if method == "POST" else "notification_events:read"
+        )
+        if claims is None:
+            return
+
+        validated = None
+        key = None
+        if method == "POST":
+            try:
+                content_length = int(self.headers.get("Content-Length", "0"))
+                if content_length < 1 or content_length > DASHBOARD_NOTIFICATION_MAX_BODY_BYTES:
+                    return self._error(400, "INVALID_REQUEST", "알림 이벤트 정보를 확인해 주세요.")
+                body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
+                return self._error(400, "INVALID_REQUEST", "알림 이벤트 정보를 확인해 주세요.")
+            if not isinstance(body, dict) or set(body) != {
+                "storePublicId", "couponPublicId", "title", "body", "startsAt", "expiresAt"
+            }:
+                return self._error(400, "INVALID_REQUEST", "알림 이벤트 정보를 확인해 주세요.")
+            store_id, coupon_id = body["storePublicId"], body["couponPublicId"]
+            title, message = body["title"], body["body"]
+            if (not isinstance(store_id, str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", store_id)
+                    or not isinstance(coupon_id, str) or not 1 <= len(coupon_id) <= 191 or "/" in coupon_id
+                    or not isinstance(title, str) or title != title.strip() or not 1 <= len(title) <= 120
+                    or any(ord(char) < 32 or ord(char) == 127 for char in title)
+                    or not isinstance(message, str) or message != message.strip() or not 1 <= len(message) <= 4000
+                    or any((ord(char) < 32 and char not in "\n\t") or ord(char) == 127 for char in message)):
+                return self._error(400, "INVALID_REQUEST", "알림 이벤트 정보를 확인해 주세요.")
+            if store_id not in claims["store_public_ids"]:
+                return self._error(403, "FORBIDDEN", "해당 매장 알림 이벤트에 대한 권한이 없습니다.")
+            try:
+                title.encode("utf-8")
+                message.encode("utf-8")
+                starts_at = _notification_datetime(body["startsAt"])
+                expires_at = _notification_datetime(body["expiresAt"])
+            except (UnicodeEncodeError, ValueError, TypeError):
+                return self._error(400, "INVALID_REQUEST", "알림 기간은 시간대가 포함된 ISO-8601 형식이어야 합니다.")
+            if starts_at >= expires_at:
+                return self._error(400, "INVALID_REQUEST", "알림 시작 시각은 만료 시각보다 빨라야 합니다.")
+            key = self.headers.get("Idempotency-Key", "")
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", key):
+                return self._error(400, "IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key 헤더가 필요합니다.")
+            validated = (store_id, coupon_id, title, message, starts_at, expires_at)
+
+        connection = None
+        try:
+            connection = _dashboard_db_connect()
+            cursor = connection.cursor(dictionary=True)
+            cursor.execute("DELETE FROM coupon_notification_events WHERE expires_at <= UTC_TIMESTAMP(6)")
+            if method == "GET":
+                allowed = sorted(claims["store_public_ids"])
+                placeholders = ",".join(["%s"] * len(allowed))
+                cursor.execute(
+                    "SELECT event_uuid, store_public_id, coupon_public_id, title, body, starts_at, expires_at, created_at "
+                    "FROM coupon_notification_events WHERE store_public_id IN (" + placeholders + ") "
+                    "AND expires_at > UTC_TIMESTAMP(6) ORDER BY created_at DESC, event_uuid",
+                    tuple(allowed),
+                )
+                events = [self._notification_event_dto(row) for row in cursor.fetchall()]
+                cursor.close()
+                connection.commit()
+                return self._send(200, {"events": events})
+
+            store_id, coupon_id, title, message, starts_at, expires_at = validated
+            cursor.execute(
+                "SELECT event_uuid, store_public_id, coupon_public_id, title, body, starts_at, expires_at, created_at "
+                "FROM coupon_notification_events WHERE idempotency_key=%s FOR UPDATE",
+                (key,),
+            )
+            prior = cursor.fetchone()
+            if prior:
+                same = (
+                    prior["store_public_id"] == store_id and prior["coupon_public_id"] == coupon_id
+                    and prior["title"] == title and prior["body"] == message
+                    and _clean_datetime(prior["starts_at"].isoformat() if hasattr(prior["starts_at"], "isoformat")
+                                        else str(prior["starts_at"])) == starts_at
+                    and _clean_datetime(prior["expires_at"].isoformat() if hasattr(prior["expires_at"], "isoformat")
+                                        else str(prior["expires_at"])) == expires_at
+                )
+                if not same:
+                    connection.rollback()
+                    return self._error(409, "CONFLICT", "Idempotency-Key가 다른 요청에 사용되었습니다.")
+                event = self._notification_event_dto(prior)
+                cursor.close()
+                connection.commit()
+                return self._send(200, {"event": event})
+
+            cursor.execute(
+                "SELECT coupon_public_id, expires_at, target_region_codes FROM coupons "
+                "WHERE coupon_public_id=%s AND store_public_id=%s AND status='published' LIMIT 1 FOR UPDATE",
+                (coupon_id, store_id),
+            )
+            coupon = cursor.fetchone()
+            if not coupon:
+                connection.rollback()
+                return self._error(404, "NOT_FOUND", "발행된 매장 쿠폰을 찾을 수 없습니다.")
+            coupon_expires = coupon["expires_at"]
+            if getattr(coupon_expires, "tzinfo", None) is not None:
+                coupon_expires = coupon_expires.astimezone(timezone.utc).replace(tzinfo=None)
+            if expires_at > coupon_expires:
+                connection.rollback()
+                return self._error(400, "INVALID_REQUEST", "알림 만료 시각은 쿠폰 만료 시각보다 늦을 수 없습니다.")
+            target_codes = coupon.get("target_region_codes")
+            if isinstance(target_codes, (bytes, bytearray)):
+                target_codes = bytes(target_codes).decode("utf-8")
+            if isinstance(target_codes, str):
+                target_codes = json.loads(target_codes)
+            if target_codes is None:
+                target_codes = []
+            if (not isinstance(target_codes, list) or len(target_codes) > 4000
+                    or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{10}", code)
+                           for code in target_codes)
+                    or len(set(target_codes)) != len(target_codes)):
+                connection.rollback()
+                return self._error(503, "SERVICE_UNAVAILABLE", "쿠폰 지역 정보를 확인할 수 없습니다.")
+
+            event_uuid = str(uuid.uuid4())
+            created_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            cursor.execute(
+                "INSERT INTO coupon_notification_events "
+                "(event_uuid, store_public_id, coupon_public_id, title, body, starts_at, expires_at, "
+                "target_region_codes, idempotency_key, created_by) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (event_uuid, store_id, coupon_id, title, message, starts_at, expires_at,
+                 json.dumps(target_codes, separators=(",", ":")), key,
+                 str(claims.get("sub") or "dashboard-admin")),
+            )
+            event = {
+                "id": event_uuid, "storePublicId": store_id, "couponPublicId": coupon_id,
+                "title": title, "body": message, "startsAt": _notification_iso(starts_at),
+                "expiresAt": _notification_iso(expires_at), "createdAt": _notification_iso(created_at),
+            }
+            cursor.close()
+            connection.commit()
+            return self._send(201, {"event": event})
+        except Exception as exc:
+            if connection:
+                connection.rollback()
+            if method == "POST" and getattr(exc, "errno", None) == 1062:
+                try:
+                    cursor = connection.cursor(dictionary=True)
+                    cursor.execute(
+                        "SELECT event_uuid, store_public_id, coupon_public_id, title, body, starts_at, expires_at, created_at "
+                        "FROM coupon_notification_events WHERE idempotency_key=%s",
+                        (key,),
+                    )
+                    raced = cursor.fetchone()
+                    if raced:
+                        same = (raced["store_public_id"] == validated[0]
+                                and raced["coupon_public_id"] == validated[1]
+                                and raced["title"] == validated[2] and raced["body"] == validated[3]
+                                and _clean_datetime(str(raced["starts_at"])) == validated[4]
+                                and _clean_datetime(str(raced["expires_at"])) == validated[5])
+                        if same:
+                            event = self._notification_event_dto(raced)
+                            connection.commit()
+                            return self._send(200, {"event": event})
+                        return self._error(409, "CONFLICT", "Idempotency-Key가 다른 요청에 사용되었습니다.")
+                except Exception:
+                    pass
+            return self._error(503, "SERVICE_UNAVAILABLE", "알림 이벤트를 처리할 수 없습니다.")
+        finally:
+            if connection:
+                connection.close()
+
     def _register_membership(self, member_type, member_id):
         try:
             claims = _dashboard_bearer_claims(self.headers, "membership:write")
@@ -775,6 +1004,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/v1/dashboard/notification-events":
+            return self._dashboard_notification_events("POST")
         business_membership = re.fullmatch(r"/api/v1/dashboard/memberships/business/([^/]+)", path)
         consumer_membership = re.fullmatch(r"/api/v1/dashboard/memberships/consumer/([^/]+)", path)
         if business_membership:
@@ -883,6 +1114,9 @@ class Handler(BaseHTTPRequestHandler):
                     "AND so.store_public_id IN (" + ids_sql + ") ORDER BY so.store_public_id;"
                 )
                 return self._send(200, {"stores": [json.loads(row[0]) for row in rows]})
+
+            if path == "/api/v1/dashboard/notification-events":
+                return self._dashboard_notification_events("GET")
             if path == "/health":
                 rows = query_ro("SELECT COUNT(*) FROM region_master WHERE is_active=1;")
                 return self._send(200, {"ok": True, "service": "dashboard-v2", "region_active": int(rows[0][0])})
@@ -1158,4 +1392,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+def main():
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()
