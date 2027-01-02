@@ -26,6 +26,12 @@ _dashboard_login_lock = threading.Lock()
 def _internal_guest_context(handler):
     """Resolve explicitly configured internal read scope or fail closed."""
     try:
+        if os.getenv("APP_ENV") in {"internal", "staging"}:
+            database = ENV.get("DB_NAME", "")
+            requested_database = os.getenv("DB_NAME")
+            if database != "tkb_v2_staging" or (requested_database and requested_database != database):
+                raise ValueError
+            return {"store_public_ids": ["stg-store-0001"]}
         if os.getenv("APP_ENV") != "internal" or os.getenv("INTERNAL_GUEST_ENABLED", "").lower() != "true":
             raise ValueError
         database = ENV.get("DB_NAME", "")
@@ -52,13 +58,13 @@ def _internal_guest_context(handler):
 
 
 def _internal_runtime_mode(handler):
-    if os.getenv("APP_ENV") != "internal":
+    if os.getenv("APP_ENV") not in {"internal", "staging"}:
         return {"mode": "external", "loginRequired": True, "storePublicIds": []}
     try:
         context = _internal_guest_context(handler)
     except RuntimeError:
         return {"mode": "external", "loginRequired": True, "storePublicIds": []}
-    return {"mode": "internal", "loginRequired": False,
+    return {"mode": os.getenv("APP_ENV"), "loginRequired": False,
             "storePublicIds": context["store_public_ids"]}
 
 
@@ -162,7 +168,7 @@ def dashboard_actor(headers):
 
 
 def _dashboard_read_scope(handler, store_public_id, scope, allowlist_claim):
-    if "Authorization" not in handler.headers and os.getenv("APP_ENV") == "internal":
+    if "Authorization" not in handler.headers and os.getenv("APP_ENV") in {"internal", "staging"}:
         try:
             store_ids = _internal_guest_context(handler)["store_public_ids"]
         except RuntimeError:
@@ -632,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/v1/dashboard/runtime-mode":
                 return self._send(200, _internal_runtime_mode(self))
             if path in {"/api/v1/dashboard/stores", "/api/v1/dashboard/stores/"}:
-                if os.getenv("APP_ENV") != "internal":
+                if os.getenv("APP_ENV") not in {"internal", "staging"}:
                     return self._send(404, {"ok": False, "error": "not_found"})
                 if "Authorization" in self.headers:
                     try:
@@ -839,7 +845,7 @@ class Handler(BaseHTTPRequestHandler):
                 member_id = business_membership.group(1)
                 if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,35}", member_id):
                     return self._send(400, {"error": "invalid_request"})
-                if "Authorization" not in self.headers and os.getenv("APP_ENV") == "internal":
+                if "Authorization" not in self.headers and os.getenv("APP_ENV") in {"internal", "staging"}:
                     try:
                         allowed_stores = _internal_guest_context(self)["store_public_ids"]
                     except RuntimeError:
@@ -874,7 +880,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"membership": json.loads(rows[0][0])})
             if aggregate:
                 internal_store_ids = None
-                if "Authorization" not in self.headers and os.getenv("APP_ENV") == "internal":
+                if "Authorization" not in self.headers and os.getenv("APP_ENV") in {"internal", "staging"}:
                     try:
                         internal_store_ids = _internal_guest_context(self)["store_public_ids"]
                         allowed_stores = set(internal_store_ids)

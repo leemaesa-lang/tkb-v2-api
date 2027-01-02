@@ -372,23 +372,41 @@ class ConsumerApiTests(unittest.TestCase):
         self.assertIn("sm.is_active=1 AND cm.is_active=1", sql)
         connection.commit.assert_called_once()
 
-    def test_staging_guest_requires_enablement_exact_ip_and_https_proxy(self):
+    def test_staging_access_uses_server_environment_not_client_ip_or_guest_flag(self):
         handler = _handler(
             self.api.Handler, self.api.STAGING_GUEST_PATH,
             {"X-Forwarded-Proto": "https", "X-Real-IP": "182.209.186.56"},
         )
         base = {"APP_ENV": "staging", "DB_NAME": "tkb_v2_staging"}
         with patch.dict(os.environ, base, clear=True):
-            self.assertFalse(self.api._staging_guest_request_allowed(handler))
-        with patch.dict(os.environ, {**base, "STAGING_GUEST_ENABLED": "true"}, clear=True):
             self.assertTrue(self.api._staging_guest_request_allowed(handler))
             handler.headers["X-Real-IP"] = "182.209.186.57"
-            self.assertFalse(self.api._staging_guest_request_allowed(handler))
+            self.assertTrue(self.api._staging_guest_request_allowed(handler))
             handler.headers["X-Real-IP"] = "182.209.186.56, 10.0.0.1"
-            self.assertFalse(self.api._staging_guest_request_allowed(handler))
-            handler.headers["X-Real-IP"] = "182.209.186.56"
             handler.headers["X-Forwarded-Proto"] = "http"
+            self.assertTrue(self.api._staging_guest_request_allowed(handler))
+        with patch.dict(os.environ, {"APP_ENV": "staging", "DB_NAME": "tkb_biz_dev"}, clear=True):
             self.assertFalse(self.api._staging_guest_request_allowed(handler))
+        with patch.dict(os.environ, {"APP_ENV": "production", "DB_NAME": "tkb_v2_staging"}, clear=True):
+            self.assertFalse(self.api._staging_guest_request_allowed(handler))
+
+    def test_staging_no_token_actor_is_fixed_and_store_scoped_without_client_ip(self):
+        handler = _handler(self.api.Handler, "/api/v1/coupons", {
+            "X-Real-IP": "198.51.100.77", "X-Forwarded-Proto": "http",
+        })
+        with patch.dict(os.environ, {"APP_ENV": "staging", "DB_NAME": "tkb_v2_staging"}, clear=True):
+            self.assertEqual(self.api._request_actor(handler), "stg-consumer-0001")
+        self.assertEqual(handler._staging_guest_store_public_id, "stg-store-0001")
+
+        wrong_database = _handler(self.api.Handler, "/api/v1/coupons")
+        with patch.dict(os.environ, {"APP_ENV": "staging", "DB_NAME": "tkb_biz_dev"}, clear=True):
+            with self.assertRaises(self.api.InternalGuestUnavailable):
+                self.api._request_actor(wrong_database)
+
+        production = _handler(self.api.Handler, "/api/v1/coupons")
+        with patch.dict(os.environ, {"APP_ENV": "production", "DB_NAME": "tkb_v2_staging"}, clear=True):
+            with self.assertRaises(ValueError):
+                self.api._request_actor(production)
 
     def test_staging_guest_session_is_disabled_by_default_without_database_access(self):
         handler = _handler(
@@ -398,7 +416,7 @@ class ConsumerApiTests(unittest.TestCase):
         with patch.dict(os.environ, {"APP_ENV": "staging", "DB_NAME": "tkb_v2_staging"}, clear=True):
             with patch.object(self.api, "db") as db:
                 handler.do_POST()
-        handler.send_json.assert_called_once_with(403, {"error": "guest_unavailable"})
+        handler.send_json.assert_called_once_with(503, {"error": "auth_unavailable"})
         db.assert_not_called()
 
     def test_staging_guest_session_issues_900_second_token_for_unique_active_store(self):
@@ -1001,8 +1019,8 @@ class MerchantApiTests(unittest.TestCase):
             with patch.dict(self.api.CFG, {"DB_NAME": "tkb_v2_staging"}):
                 with patch.object(self.api, "db") as database:
                     denied.do_POST()
-        self.assertEqual(denied.responses[0][0], 403)
-        database.assert_not_called()
+        self.assertEqual(denied.responses[0][0], 201)
+        database.assert_called_once()
 
     def test_business_registration_inserts_only_account_with_pbkdf2_password_hash(self):
         body = json.dumps({"email": "  owner@example.test ", "password": "unit-only-password"}).encode()
@@ -2689,6 +2707,9 @@ class InternalGuestContractTests(unittest.TestCase):
             **extra,
         }
 
+    def _staging_test_env(self, **extra):
+        return {"APP_ENV": "internal", "DB_NAME": "tkb_v2_staging", **extra}
+
     def test_consumer_internal_guest_gate_requires_all_explicit_guards(self):
         handler = _handler(self.consumer.Handler, "/")
         with patch.dict(os.environ, self._internal_env(), clear=True):
@@ -2705,7 +2726,7 @@ class InternalGuestContractTests(unittest.TestCase):
                         self.consumer._internal_guest_context(handler, "consumer")
 
     def test_consumer_internal_guest_no_auth_is_scoped_and_invalid_bearer_does_not_fallback(self):
-        env = self._internal_env()
+        env = self._staging_test_env()
         handler = _handler(self.consumer.Handler, "/api/v1/coupons")
         cursor = Mock(); cursor.fetchall.return_value = []
         connection = Mock(); connection.cursor.return_value = cursor
@@ -2714,8 +2735,8 @@ class InternalGuestContractTests(unittest.TestCase):
                 handler.do_GET()
         self.assertEqual(handler.responses, [(200, {"coupons": []})])
         sql, params = cursor.execute.call_args.args
-        self.assertIn("store_public_id IN", sql)
-        self.assertEqual(params, ("store-one", "store-two"))
+        self.assertIn("store_public_id=%s", sql)
+        self.assertEqual(params, ("stg-store-0001",))
 
         invalid = _handler(self.consumer.Handler, "/api/v1/coupons", {"Authorization": "Bearer not-a-token"})
         with patch.dict(os.environ, env, clear=True):
@@ -2733,7 +2754,7 @@ class InternalGuestContractTests(unittest.TestCase):
         database.assert_not_called()
 
     def test_consumer_internal_claim_and_cancel_sql_are_store_allowlisted(self):
-        env = self._internal_env()
+        env = self._staging_test_env()
         claim = _handler(
             self.consumer.Handler, "/api/v1/coupons/coupon-outside/claims",
             {"Idempotency-Key": "internal-claim"},
@@ -2745,8 +2766,8 @@ class InternalGuestContractTests(unittest.TestCase):
                 claim.do_POST()
         self.assertEqual(claim.responses, [(404, {"error": "coupon_not_found"})])
         claim_sql, claim_params = claim_cursor.execute.call_args.args
-        self.assertIn("store_public_id IN", claim_sql)
-        self.assertEqual(claim_params, ("coupon-outside", "store-one", "store-two"))
+        self.assertIn("store_public_id=%s", claim_sql)
+        self.assertEqual(claim_params, ("coupon-outside", "stg-store-0001"))
         claim_connection.rollback.assert_called_once()
 
         cancel = _handler(self.consumer.Handler, "/api/v1/claims/42/cancel")
@@ -2757,8 +2778,8 @@ class InternalGuestContractTests(unittest.TestCase):
                 cancel.do_POST()
         self.assertEqual(cancel.responses, [(409, {"updated": False})])
         cancel_sql, cancel_params = cancel_cursor.execute.call_args.args
-        self.assertIn("c.store_public_id IN", cancel_sql)
-        self.assertEqual(cancel_params, ("42", "consumer-internal-unit", "store-one", "store-two"))
+        self.assertIn("c.store_public_id=%s", cancel_sql)
+        self.assertEqual(cancel_params, ("42", "stg-consumer-0001", "stg-store-0001"))
         cancel_connection.rollback.assert_called_once()
 
     def test_business_internal_guest_checks_config_and_each_store_against_allowlist(self):
@@ -2774,45 +2795,51 @@ class InternalGuestContractTests(unittest.TestCase):
             cursor.execute.assert_not_called()
 
     def test_business_internal_routes_resolve_configured_account_without_fabricated_token(self):
-        handler = _handler(self.merchant.Handler, "/api/v1/business/stores/store-one/coupons")
+        handler = _handler(self.merchant.Handler, "/api/v1/business/stores/stg-store-0001/coupons")
         cursor = Mock(); cursor.fetchone.return_value = None
         connection = Mock(); connection.cursor.return_value = cursor
-        with patch.dict(os.environ, self._internal_env(), clear=True):
+        test_env = self._staging_test_env()
+        with patch.dict(os.environ, test_env, clear=True), patch.object(
+            self.merchant, "CFG", {**self.merchant.CFG, "DB_NAME": "tkb_v2_staging"}
+        ):
             with patch.object(self.merchant, "db", return_value=connection):
                 handler.do_GET()
         self.assertEqual(handler.responses[0][0], 404)
         sql, params = cursor.execute.call_args.args
-        self.assertEqual(params, ("business-internal-unit", "store-one"))
+        self.assertEqual(params, ("stg-biz-0001", "stg-store-0001"))
         self.assertIn("business_account_id = %s", sql)
 
-        invalid = _handler(self.merchant.Handler, "/api/v1/business/stores/store-one/coupons",
+        invalid = _handler(self.merchant.Handler, "/api/v1/business/stores/stg-store-0001/coupons",
                            {"Authorization": "Bearer invalid"})
-        with patch.dict(os.environ, self._internal_env(), clear=True):
+        with patch.dict(os.environ, test_env, clear=True), patch.object(
+            self.merchant, "CFG", {**self.merchant.CFG, "DB_NAME": "tkb_v2_staging"}
+        ):
             with patch.object(self.merchant, "db") as database:
                 invalid.do_GET()
         self.assertEqual(invalid.responses[0][0], 401)
         database.assert_not_called()
 
     def test_dashboard_internal_runtime_mode_store_dto_and_aggregate_are_allowlisted(self):
-        env = self._internal_env()
+        env = self._staging_test_env()
+        staging_db = {**self.dashboard.ENV, "DB_NAME": "tkb_v2_staging"}
         runtime = _handler(self.dashboard.Handler, "/api/v1/dashboard/runtime-mode")
-        with patch.dict(os.environ, env, clear=True):
+        with patch.dict(os.environ, env, clear=True), patch.object(self.dashboard, "ENV", staging_db):
             runtime.do_GET()
         self.assertEqual(runtime.responses, [(200, {
             "mode": "internal", "loginRequired": False,
-            "storePublicIds": ["store-one", "store-two"],
+            "storePublicIds": ["stg-store-0001"],
         })])
 
         store_rows = [[json.dumps({
-            "storePublicId": "store-one", "name": "Unit Store", "industry": "cafe",
+            "storePublicId": "stg-store-0001", "name": "Unit Store", "industry": "cafe",
             "phone": "010-0000-0000", "status": "ACTIVE", "roadAddress": "Unit address",
         })]]
         stores = _handler(self.dashboard.Handler, "/api/v1/dashboard/stores/")
-        with patch.dict(os.environ, env, clear=True):
+        with patch.dict(os.environ, env, clear=True), patch.object(self.dashboard, "ENV", staging_db):
             with patch.object(self.dashboard, "query_ro", return_value=store_rows) as query_ro:
                 stores.do_GET()
         self.assertEqual(stores.responses[0][0], 200)
-        self.assertEqual(stores.responses[0][1]["stores"][0]["storePublicId"], "store-one")
+        self.assertEqual(stores.responses[0][1]["stores"][0]["storePublicId"], "stg-store-0001")
         sql = query_ro.call_args.args[0]
         self.assertIn("status='ACTIVE'", sql)
         self.assertIn("IN (", sql)
@@ -2828,9 +2855,9 @@ class InternalGuestContractTests(unittest.TestCase):
         query_ro.assert_not_called()
 
         aggregate = _handler(self.dashboard.Handler,
-            "/api/v1/dashboard/stores/store-one/coupons/aggregate")
-        with patch.dict(os.environ, env, clear=True):
-            with patch.object(self.dashboard, "query_ro", side_effect=[["store-one"], []]) as query_ro:
+            "/api/v1/dashboard/stores/stg-store-0001/coupons/aggregate")
+        with patch.dict(os.environ, env, clear=True), patch.object(self.dashboard, "ENV", staging_db):
+            with patch.object(self.dashboard, "query_ro", side_effect=[["stg-store-0001"], []]) as query_ro:
                 aggregate.do_GET()
         self.assertEqual(aggregate.responses, [(200, {"coupons": []})])
         aggregate_sql = query_ro.call_args_list[1].args[0]

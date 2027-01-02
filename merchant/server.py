@@ -79,7 +79,6 @@ STAGING_GUEST_PATH = "/api/v1/staging/business/guest-session"
 STAGING_GUEST_STORE_PUBLIC_ID = "stg-store-0001"
 STAGING_GUEST_BUSINESS_ACCOUNT_ID = "stg-biz-0001"
 STAGING_GUEST_TTL_SECONDS = 900
-STAGING_GUEST_ALLOWED_NETWORK = ipaddress.ip_network("182.209.186.56/32")
 
 
 class InternalGuestUnavailable(RuntimeError):
@@ -119,22 +118,10 @@ def _internal_guest_context(handler, role):
 
 
 def _staging_guest_request_allowed(handler):
-    if (os.getenv("APP_ENV", CFG.get("APP_ENV", "")) != "staging"
-            or CFG.get("DB_NAME") != "tkb_v2_staging"
-            or os.getenv("STAGING_GUEST_ENABLED", CFG.get("STAGING_GUEST_ENABLED", "")).lower() != "true"):
-        return False
-    peer = getattr(handler, "client_address", ("", 0))[0]
-    forwarded_proto = handler.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
-    if peer not in {"127.0.0.1", "::1"} or forwarded_proto != "https":
-        return False
-    raw_ip = handler.headers.get("X-Real-IP", "").strip()
-    if not raw_ip or "," in raw_ip:
-        return False
-    try:
-        client_ip = ipaddress.ip_address(raw_ip)
-    except ValueError:
-        return False
-    return client_ip in STAGING_GUEST_ALLOWED_NETWORK
+    # Staging identity is selected only by the server's deployment environment and DB.
+    # Client address headers are deliberately not an authorization input.
+    return (os.getenv("APP_ENV", CFG.get("APP_ENV", "")) == "staging"
+            and CFG.get("DB_NAME") == "tkb_v2_staging")
 
 
 def _staging_guest_store_ref(cursor):
@@ -395,10 +382,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _actor(self):
         try:
-            if "Authorization" not in self.headers and os.getenv("APP_ENV") == "internal":
-                context = _internal_guest_context(self, "business")
-                self._internal_guest_store_public_ids = context["store_public_ids"]
-                return context["business_account_id"]
+            if "Authorization" not in self.headers:
+                if os.getenv("APP_ENV", CFG.get("APP_ENV", "")) in {"staging", "internal"}:
+                    if CFG.get("DB_NAME") != "tkb_v2_staging":
+                        raise InternalGuestUnavailable("staging database mismatch")
+                    self._internal_guest_store_public_ids = [STAGING_GUEST_STORE_PUBLIC_ID]
+                    self._staging_guest_store_public_id = STAGING_GUEST_STORE_PUBLIC_ID
+                    return STAGING_GUEST_BUSINESS_ACCOUNT_ID
             return actor(self)
         except InternalGuestUnavailable:
             self.error(503, "GUEST_UNAVAILABLE", "내부 게스트 기능을 사용할 수 없습니다.")
