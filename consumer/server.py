@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import base64, hashlib, hmac, ipaddress, json, os, re, time, uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import mysql.connector
 
 PORT = int(os.getenv("APP_PORT", "5101"))
@@ -210,9 +210,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health": return self.send_json(200, {"ok": True})
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
         detail = re.fullmatch(r"/api/public/coupons/([^/]+)", path)
         if path == "/api/public/coupons" or detail:
+            region_codes = None
+            if not detail:
+                query = parse_qs(parsed_url.query, keep_blank_values=True)
+                raw_region_codes = query.get("region_codes")
+                if raw_region_codes is not None:
+                    if len(raw_region_codes) != 1:
+                        return self.send_json(400, {"error": "invalid_region_filter"})
+                    region_codes = raw_region_codes[0].split(",")
+                    if (not region_codes or len(region_codes) > 4000
+                            or any(not re.fullmatch(r"[0-9]{10}", code) for code in region_codes)
+                            or len(set(region_codes)) != len(region_codes)):
+                        return self.send_json(400, {"error": "invalid_region_filter"})
             conn = db()
             try:
                 cur = conn.cursor(dictionary=True)
@@ -232,7 +245,17 @@ class Handler(BaseHTTPRequestHandler):
                     cur.close(); conn.commit()
                     if not row: return self.send_json(404, {"error": "coupon_not_found"})
                     return self.send_json(200, {"coupon": public_coupon_dto(row)})
-                cur.execute(projection + " ORDER BY c.created_at DESC")
+                if region_codes is None:
+                    cur.execute(projection + " ORDER BY c.created_at DESC")
+                else:
+                    region_predicate = " OR ".join(
+                        "JSON_CONTAINS(c.target_region_codes, JSON_QUOTE(%s), '$')"
+                        for _ in region_codes
+                    )
+                    cur.execute(
+                        projection + " AND (" + region_predicate + ") ORDER BY c.created_at DESC",
+                        tuple(region_codes),
+                    )
                 rows = cur.fetchall(); cur.close(); conn.commit()
                 return self.send_json(200, {"coupons": [public_coupon_dto(row) for row in rows]})
             except Exception:

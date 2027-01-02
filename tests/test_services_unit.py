@@ -417,6 +417,32 @@ class ConsumerApiTests(unittest.TestCase):
         self.assertIn("c.target_region_codes", cursor.execute.call_args.args[0])
         connection.commit.assert_called_once()
 
+    def test_public_coupon_list_filters_by_any_requested_region_code(self):
+        handler = _handler(self.api.Handler, "/api/public/coupons?region_codes=1168010100,1168010300")
+        cursor = Mock(); cursor.fetchall.return_value = []
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.object(self.api, "db", return_value=connection):
+            handler.do_GET()
+        self.assertEqual(handler.responses, [(200, {"coupons": []})])
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("JSON_CONTAINS(c.target_region_codes", sql)
+        self.assertEqual(sql.count("JSON_CONTAINS(c.target_region_codes"), 2)
+        self.assertEqual(params, ("1168010100", "1168010300"))
+        connection.commit.assert_called_once()
+
+    def test_public_coupon_list_rejects_invalid_region_filter_without_database_access(self):
+        for path in (
+            "/api/public/coupons?region_codes=역삼동",
+            "/api/public/coupons?region_codes=1168010100,1168010100",
+            "/api/public/coupons?region_codes=",
+        ):
+            with self.subTest(path=path):
+                handler = _handler(self.api.Handler, path)
+                with patch.object(self.api, "db") as database:
+                    handler.do_GET()
+                self.assertEqual(handler.responses, [(400, {"error": "invalid_region_filter"})])
+                database.assert_not_called()
+
     def test_public_coupon_detail_selects_target_region_codes(self):
         handler = _handler(self.api.Handler, "/api/public/coupons/coupon-region-1")
         cursor = Mock()
