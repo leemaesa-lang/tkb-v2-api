@@ -1706,24 +1706,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.error(409, "CONFLICT", "현재 쿠폰 상태에서는 게시할 수 없습니다.")
         category_code = coupon.get("category_code")
         subcategory_code = coupon.get("subcategory_code")
-        if (category_code is None) != (subcategory_code is None):
+        if (not isinstance(category_code, str) or not category_code
+                or not isinstance(subcategory_code, str) or not subcategory_code):
             conn.rollback()
             return self.error(400, "INVALID_REQUEST", "쿠폰 카테고리를 확인해 주세요.")
-        if category_code is not None:
-            if (not isinstance(category_code, str) or not category_code
-                    or not isinstance(subcategory_code, str) or not subcategory_code):
-                conn.rollback()
-                return self.error(400, "INVALID_REQUEST", "쿠폰 카테고리를 확인해 주세요.")
-            cursor.execute(
-                "SELECT cm.category_code FROM category_master cm "
-                "JOIN subcategory_master sm ON sm.category_code=cm.category_code "
-                "WHERE cm.category_code=%s AND cm.is_active=1 "
-                "AND sm.subcategory_code=%s AND sm.is_active=1 LIMIT 1 FOR UPDATE",
-                (category_code, subcategory_code),
-            )
-            if not cursor.fetchone():
-                conn.rollback()
-                return self.error(400, "INVALID_REQUEST", "쿠폰 카테고리를 확인해 주세요.")
+        cursor.execute(
+            "SELECT cm.category_code FROM category_master cm "
+            "JOIN subcategory_master sm ON sm.category_code=cm.category_code "
+            "WHERE cm.category_code=%s AND cm.is_active=1 "
+            "AND sm.subcategory_code=%s AND sm.is_active=1 LIMIT 1 FOR UPDATE",
+            (category_code, subcategory_code),
+        )
+        if not cursor.fetchone():
+            conn.rollback()
+            return self.error(400, "INVALID_REQUEST", "쿠폰 카테고리를 확인해 주세요.")
         cursor.execute(
             "SELECT lot_uuid FROM wallet_credit_lots WHERE store_public_id = %s "
             "AND expires_at <= NOW(6) AND clawback_at IS NULL "

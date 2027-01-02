@@ -548,6 +548,32 @@ class ConsumerApiTests(unittest.TestCase):
         self.assertIn("c.target_region_codes", cursor.execute.call_args.args[0])
         connection.commit.assert_called_once()
 
+    def test_public_coupon_list_filters_by_any_requested_region_code(self):
+        handler = _handler(self.api.Handler, "/api/public/coupons?region_codes=1168010100,1168010300")
+        cursor = Mock(); cursor.fetchall.return_value = []
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.object(self.api, "db", return_value=connection):
+            handler.do_GET()
+        self.assertEqual(handler.responses, [(200, {"coupons": []})])
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("JSON_CONTAINS(c.target_region_codes", sql)
+        self.assertEqual(sql.count("JSON_CONTAINS(c.target_region_codes"), 2)
+        self.assertEqual(params, ("1168010100", "1168010300"))
+        connection.commit.assert_called_once()
+
+    def test_public_coupon_list_rejects_invalid_region_filter_without_database_access(self):
+        for path in (
+            "/api/public/coupons?region_codes=역삼동",
+            "/api/public/coupons?region_codes=1168010100,1168010100",
+            "/api/public/coupons?region_codes=",
+        ):
+            with self.subTest(path=path):
+                handler = _handler(self.api.Handler, path)
+                with patch.object(self.api, "db") as database:
+                    handler.do_GET()
+                self.assertEqual(handler.responses, [(400, {"error": "invalid_region_filter"})])
+                database.assert_not_called()
+
     def test_public_coupon_detail_selects_target_region_codes(self):
         handler = _handler(self.api.Handler, "/api/public/coupons/coupon-region-1")
         cursor = Mock()
@@ -1139,8 +1165,10 @@ class MerchantApiTests(unittest.TestCase):
         cursor = Mock()
         cursor.fetchone.side_effect = [
             {"store_public_id": "store-path", "merchant_ref": "internal-ref"},
-            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft", "issued_count": 2},
+            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft", "issued_count": 2,
+             "category_code": "CAT-1", "subcategory_code": "SUB-1"},
             None,
+            {"category_code": "CAT-1"},
             {"available_balance_won": 5000},
         ]
         cursor.fetchall.side_effect = [[], []]
@@ -1156,12 +1184,13 @@ class MerchantApiTests(unittest.TestCase):
         handler.send_json.assert_called_once_with(
             200, {"couponPublicId": "coupon-path", "status": "published"}
         )
-        self.assertEqual(cursor.execute.call_count, 8)
+        self.assertEqual(cursor.execute.call_count, 9)
         self.assertIn("FOR UPDATE", cursor.execute.call_args_list[0].args[0])
         self.assertIn("FOR UPDATE", cursor.execute.call_args_list[1].args[0])
-        self.assertIn("wallet_credit_lots", cursor.execute.call_args_list[3].args[0])
-        self.assertIn("UPDATE coupons", cursor.execute.call_args_list[6].args[0])
-        ledger_sql, ledger_params = cursor.execute.call_args_list[7].args
+        self.assertIn("category_master", cursor.execute.call_args_list[3].args[0])
+        self.assertIn("wallet_credit_lots", cursor.execute.call_args_list[4].args[0])
+        self.assertIn("UPDATE coupons", cursor.execute.call_args_list[7].args[0])
+        ledger_sql, ledger_params = cursor.execute.call_args_list[8].args
         self.assertIn("INSERT INTO wallet_deposits", ledger_sql)
         self.assertEqual(ledger_params[2:6], (-2000, 3000, "coupon-path", "unit-key-1"))
         connection.commit.assert_called_once()
@@ -1171,8 +1200,10 @@ class MerchantApiTests(unittest.TestCase):
         cursor = Mock()
         cursor.fetchone.side_effect = [
             {"store_public_id": "store-path", "merchant_ref": "internal-ref"},
-            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft", "issued_count": 2},
+            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft", "issued_count": 2,
+             "category_code": "CAT-1", "subcategory_code": "SUB-1"},
             None,
+            {"category_code": "CAT-1"},
             {"available_balance_won": 1999},
         ]
         cursor.fetchall.return_value = []
@@ -1243,6 +1274,32 @@ class MerchantApiTests(unittest.TestCase):
         self.assertIn("FOR UPDATE", category_sql)
         self.assertEqual(category_params, ("CAT-1", "SUB-1"))
         self.assertFalse(any("INSERT INTO wallet_deposits" in call.args[0] for call in cursor.execute.call_args_list))
+        connection.rollback.assert_called_once()
+
+    def test_publish_rejects_draft_without_category_pair_before_wallet_charge(self):
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"},
+            {"coupon_public_id": "coupon-path", "title": "Legacy draft", "status": "draft",
+             "issued_count": 2, "target_region_codes": None,
+             "category_code": None, "subcategory_code": None},
+            None,  # no prior idempotency-key ledger entry
+        ]
+        cursor.fetchall.return_value = []
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons/coupon-path/publish",
+            {"Authorization": "Bearer " + self._token(), "Idempotency-Key": "unit-key-missing-category"},
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        self.assertEqual(handler.responses[0], (400, {
+            "code": "INVALID_REQUEST", "message": "쿠폰 카테고리를 확인해 주세요."
+        }))
+        self.assertFalse(any("category_master" in call.args[0] for call in cursor.execute.call_args_list))
+        self.assertFalse(any("INSERT INTO wallet_deposits" in call.args[0]
+                             for call in cursor.execute.call_args_list))
         connection.rollback.assert_called_once()
 
     def test_event_credit_grant_accepts_large_positive_integer_and_records_expiry_lot(self):
@@ -1347,8 +1404,9 @@ class MerchantApiTests(unittest.TestCase):
         cursor = Mock()
         cursor.fetchone.side_effect = [
             {"store_public_id": "store-path", "merchant_ref": "internal-ref"},
-            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft", "issued_count": 2},
-            None, {"available_balance_won": 5000},
+            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft", "issued_count": 2,
+             "category_code": "CAT-1", "subcategory_code": "SUB-1"},
+            None, {"category_code": "CAT-1"}, {"available_balance_won": 5000},
         ]
         cursor.fetchall.side_effect = [[], [
             {"lot_uuid": "early-lot", "remaining_won": 800},
@@ -1366,7 +1424,7 @@ class MerchantApiTests(unittest.TestCase):
                     "523e4567-e89b-12d3-a456-426614174000")):
                     handler.do_POST()
         self.assertEqual(handler.responses[0][0], 200)
-        lots_sql = cursor.execute.call_args_list[5].args[0]
+        lots_sql = cursor.execute.call_args_list[6].args[0]
         self.assertIn("ORDER BY expires_at, lot_uuid", lots_sql)
         allocations = [call.args[1] for call in cursor.execute.call_args_list
                        if "INSERT INTO wallet_credit_allocations" in call.args[0]]
@@ -2104,7 +2162,7 @@ class DashboardApiTests(unittest.TestCase):
         query = query_ro.call_args.args[0]
         self.assertIn("WHERE is_active = 1", query)
         self.assertIn("ORDER BY region_code", query)
-        self.assertIn("LIMIT 200", query.upper())
+        self.assertNotIn("LIMIT 200", query.upper())
 
     def test_public_coupon_list_is_unauthenticated_and_excludes_internal_fields(self):
         handler = _handler(self.api.Handler, "/api/public/coupons")

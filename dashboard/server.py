@@ -647,7 +647,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/regions":
                 rows = query_ro(
                     "SELECT region_code, sido_name, sigungu_name, dong_name "
-                    "FROM region_master WHERE is_active = 1 ORDER BY region_code LIMIT 200;"
+                    "FROM region_master WHERE is_active = 1 ORDER BY region_code;"
                 )
                 return self._send(200, [
                     {"region_code": r[0], "sido_name": r[1], "sigungu_name": r[2], "dong_name": r[3]}
