@@ -498,6 +498,90 @@ class ConsumerApiTests(unittest.TestCase):
         self.assertIn("store_public_id=%s", sql)
         self.assertEqual(params, ("coupon-outside-store", "stg-store-0001"))
 
+    def test_consumer_profile_get_returns_null_without_inventing_a_profile(self):
+        token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
+        handler = _handler(self.api.Handler, "/api/v1/me/profile", {"Authorization": "Bearer " + token})
+        cursor = Mock(); cursor.fetchone.return_value = None
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, {"CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_GET()
+        self.assertEqual(handler.responses, [(200, {"profile": None})])
+        self.assertIn("WHERE consumer_ref=%s", cursor.execute.call_args.args[0])
+        self.assertEqual(cursor.execute.call_args.args[1], ("consumer-unit-1",))
+        connection.commit.assert_called_once()
+
+    def test_consumer_profile_save_persists_only_authenticated_profile_fields(self):
+        token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
+        body = json.dumps({"nickname": "YS", "favoriteRegions": ["1168010100"]}).encode()
+        handler = _handler(
+            self.api.Handler, "/api/v1/me/profile",
+            {"Authorization": "Bearer " + token, "Content-Length": str(len(body))}, body,
+        )
+        cursor = Mock(); cursor.fetchone.return_value = {
+            "nickname": "YS", "favorite_regions_json": '["1168010100"]', "profile_photo_id": None,
+        }
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, {"CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_PUT()
+        self.assertEqual(handler.responses, [(200, {"profile": {
+            "nickname": "YS", "favoriteRegions": ["1168010100"], "profilePhotoId": None,
+        }})])
+        sql, params = cursor.execute.call_args_list[0].args
+        self.assertIn("INSERT INTO consumer_profiles", sql)
+        self.assertEqual(params[0], "consumer-unit-1")
+        self.assertEqual(params[1], "YS")
+        self.assertEqual(json.loads(params[2]), ["1168010100"])
+        connection.commit.assert_called_once()
+
+    def test_consumer_profile_photo_upload_is_image_validated_and_private(self):
+        token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
+        image = b"\x89PNG\r\n\x1a\nunit-test-image"
+        handler = _handler(
+            self.api.Handler, "/api/v1/me/profile/photo",
+            {"Authorization": "Bearer " + token, "Content-Length": str(len(image)), "Content-Type": "image/png"},
+            image,
+        )
+        cursor = Mock(); cursor.fetchone.return_value = {"profile_photo_id": None}
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, {"CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_PUT()
+        status, response = handler.responses[0]
+        self.assertEqual(status, 200)
+        self.assertRegex(response["profilePhotoId"], r"^[0-9a-f-]{36}$")
+        self.assertIn("INSERT INTO member_profile_photos", cursor.execute.call_args_list[1].args[0])
+        self.assertEqual(cursor.execute.call_args_list[1].args[1][3], image)
+        self.assertNotIn("http", str(response).lower())
+        connection.commit.assert_called_once()
+
+    def test_consumer_profile_photo_rejects_invalid_bytes_without_database_access(self):
+        token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
+        image = b"not-an-image"
+        handler = _handler(
+            self.api.Handler, "/api/v1/me/profile/photo",
+            {"Authorization": "Bearer " + token, "Content-Length": str(len(image)), "Content-Type": "image/jpeg"},
+            image,
+        )
+        with patch.dict(os.environ, {"CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db") as database:
+                handler.do_PUT()
+        self.assertEqual(handler.responses, [(400, {"error": "invalid_profile_photo"})])
+        database.assert_not_called()
+
+    def test_consumer_profile_photo_delete_is_authenticated_and_idempotent(self):
+        token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1", "exp": int(time.time()) + 300})
+        handler = _handler(self.api.Handler, "/api/v1/me/profile/photo", {"Authorization": "Bearer " + token})
+        cursor = Mock(); connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, {"CONSUMER_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_DELETE()
+        self.assertEqual(handler.responses, [(200, {"deleted": True})])
+        self.assertEqual(cursor.execute.call_count, 2)
+        self.assertIn("DELETE FROM member_profile_photos", cursor.execute.call_args_list[1].args[0])
+        connection.commit.assert_called_once()
+
     def test_authenticated_coupon_list_includes_public_id_for_claim_route(self):
         coupon_public_id = "323e4567-e89b-12d3-a456-426614174000"
         token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1",
@@ -970,6 +1054,104 @@ class MerchantApiTests(unittest.TestCase):
         self.assertEqual(handler.responses[0][0], 503)
         database.assert_not_called()
         self.assertNotIn("unit-juso-key", json.dumps(handler.responses))
+
+    def test_business_profile_photo_get_is_authenticated_and_account_scoped(self):
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/account/profile/photo",
+            {"Authorization": "Bearer " + self._token()},
+        )
+        handler.send_bytes = Mock()
+        image = b"\x89PNG\r\n\x1a\nunit-test-image"
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"business_account_id": "business-unit-1"},
+            {"content_type": "image/png", "content_bytes": image},
+        ]
+        connection = self._conn(cursor)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_GET()
+        handler.send_bytes.assert_called_once_with(200, "image/png", image)
+        self.assertEqual(cursor.execute.call_args_list[0].args[1], ("business-unit-1",))
+        self.assertEqual(cursor.execute.call_args_list[1].args[1], ("business-unit-1",))
+        self.assertIn("member_type = 'business'", cursor.execute.call_args_list[1].args[0])
+        connection.commit.assert_called_once()
+
+    def test_business_profile_photo_upload_stores_only_authenticated_account_bytes(self):
+        image = b"\x89PNG\r\n\x1a\nunit-test-image"
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/account/profile/photo",
+            {"Authorization": "Bearer " + self._token(), "Content-Type": "image/png",
+             "Content-Length": str(len(image))}, image,
+        )
+        cursor = Mock()
+        cursor.fetchone.side_effect = [{"business_account_id": "business-unit-1"}, None]
+        connection = self._conn(cursor)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_PUT()
+        status, response = handler.responses[0]
+        self.assertEqual(status, 200)
+        self.assertRegex(response["profilePhotoId"], r"^[0-9a-f-]{36}$")
+        sql, params = cursor.execute.call_args_list[2].args
+        self.assertIn("INSERT INTO member_profile_photos", sql)
+        self.assertEqual(params[1], "business-unit-1")
+        self.assertEqual(params[2], "image/png")
+        self.assertEqual(params[3], image)
+        self.assertEqual(params[4], self.api.hashlib.sha256(image).hexdigest())
+        self.assertEqual(params[5], len(image))
+        connection.commit.assert_called_once()
+
+    def test_business_profile_photo_rejects_bad_signature_before_database_access(self):
+        image = b"not-an-image"
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/account/profile/photo",
+            {"Authorization": "Bearer " + self._token(), "Content-Type": "image/png",
+             "Content-Length": str(len(image))}, image,
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db") as database:
+                handler.do_PUT()
+        self.assertEqual(handler.responses[0][0], 400)
+        self.assertEqual(handler.responses[0][1]["code"], "INVALID_PROFILE_PHOTO")
+        database.assert_not_called()
+
+    def test_business_profile_photo_rejects_payload_over_five_mib_before_database_access(self):
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/account/profile/photo",
+            {"Authorization": "Bearer " + self._token(), "Content-Type": "image/png",
+             "Content-Length": str(self.api.MAX_PROFILE_PHOTO_BYTES + 1)},
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db") as database:
+                handler.do_PUT()
+        self.assertEqual(handler.responses[0][0], 400)
+        self.assertEqual(handler.responses[0][1]["code"], "INVALID_PROFILE_PHOTO")
+        database.assert_not_called()
+
+    def test_business_profile_photo_delete_is_account_bound_and_idempotent(self):
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/account/profile/photo",
+            {"Authorization": "Bearer " + self._token()},
+        )
+        cursor = Mock()
+        cursor.fetchone.return_value = {"business_account_id": "business-unit-1"}
+        connection = self._conn(cursor)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_DELETE()
+        self.assertEqual(handler.responses, [(200, {"deleted": True})])
+        sql, params = cursor.execute.call_args_list[1].args
+        self.assertIn("DELETE FROM member_profile_photos", sql)
+        self.assertEqual(params, ("business-unit-1",))
+        connection.commit.assert_called_once()
+
+    def test_business_profile_photo_missing_auth_fails_before_database_access(self):
+        handler = _handler(self.api.Handler, "/api/v1/business/account/profile/photo")
+        with patch.object(self.api, "db") as database:
+            handler.do_GET()
+        self.assertEqual(handler.responses[0][0], 401)
+        database.assert_not_called()
 
     def test_business_jwt_requires_business_role_subject_and_hs256_signature(self):
         token = self._token()
@@ -2213,6 +2395,24 @@ class DashboardApiTests(unittest.TestCase):
         self.assertEqual(aggregate.responses[0][1], {"coupons": []})
         self.assertEqual(query_ro.call_count, 2)
 
+    def test_admin_login_issues_directory_scope_only_for_valid_kind_allowlist(self):
+        env = self._dashboard_auth_environment()
+        env["DASHBOARD_ADMIN_MEMBER_DIRECTORY_READ_KINDS"] = "consumer,partner"
+        handler = self._login()
+        with patch.dict(os.environ, env, clear=False):
+            handler.do_POST()
+        claims = _decode_jwt_segment(handler.responses[0][1]["accessToken"].split(".")[1])
+        self.assertIn("member_directory:read", claims["scope"])
+        self.assertEqual(claims["member_directory_kinds"], ["consumer", "partner"])
+
+        env["DASHBOARD_ADMIN_MEMBER_DIRECTORY_READ_KINDS"] = "consumer,unknown"
+        invalid = self._login()
+        with patch.dict(os.environ, env, clear=False):
+            invalid.do_POST()
+        invalid_claims = _decode_jwt_segment(invalid.responses[0][1]["accessToken"].split(".")[1])
+        self.assertNotIn("member_directory:read", invalid_claims["scope"])
+        self.assertEqual(invalid_claims["member_directory_kinds"], [])
+
     def test_admin_login_injects_wallet_read_scope_only_for_server_allowlisted_stores(self):
         env = self._dashboard_auth_environment()
         env["DASHBOARD_ADMIN_WALLET_READ_STORE_PUBLIC_IDS"] = "store-public-unit"
@@ -2589,6 +2789,124 @@ class DashboardApiTests(unittest.TestCase):
                 handler.do_GET()
         self.assertEqual(handler.responses[0][0], 401)
         query_ro.assert_not_called()
+
+    def test_member_directory_requires_distinct_scope_and_type_allowlist(self):
+        for scope, allowed_kinds, requested_kind in (
+            ([], ["consumer"], "consumer"),
+            (["member_directory:read"], ["consumer"], "business"),
+        ):
+            token = _jwt({
+                "role": "dashboard_admin", "scope": scope,
+                "member_directory_kinds": allowed_kinds, "exp": int(time.time()) + 300,
+            })
+            handler = _handler(
+                self.api.Handler,
+                f"/api/v1/dashboard/member-directory?kind={requested_kind}",
+                {"Authorization": "Bearer " + token},
+            )
+            with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+                with patch.object(self.api, "query_ro") as query_ro:
+                    handler.do_GET()
+            self.assertEqual(handler.responses, [(403, {"error": "forbidden"})])
+            query_ro.assert_not_called()
+
+    def test_member_directory_uses_separate_scope_and_keyset_pages(self):
+        token = _jwt({
+            "role": "dashboard_admin", "scope": ["member_directory:read"],
+            "member_directory_kinds": ["consumer"], "exp": int(time.time()) + 300,
+        })
+        rows = [
+            json.dumps({"id": "consumer-unit-a", "kind": "consumer", "name": "unit-a", "photoId": None}),
+            json.dumps({"id": "consumer-unit-b", "kind": "consumer", "name": "unit-b", "photoId": None}),
+        ]
+        handler = _handler(
+            self.api.Handler, "/api/v1/dashboard/member-directory?kind=consumer&limit=1",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro", return_value=[[rows[0]], [rows[1]]]) as query_ro:
+                handler.do_GET()
+        self.assertEqual(handler.responses, [(200, {
+            "members": [json.loads(rows[0])], "nextCursor": self.api._encode_member_cursor("consumer-unit-a"),
+        })])
+        sql = query_ro.call_args.args[0]
+        self.assertIn("FROM consumer_profiles cp", sql)
+        self.assertIn("ORDER BY cp.consumer_ref LIMIT 2", sql)
+        self.assertTrue(sql.lstrip().startswith("SELECT"))
+
+    def test_partner_directory_uses_only_authoritative_partner_profiles(self):
+        sql = self.api._member_directory_query("partner", None, 50)
+        self.assertIn("FROM partner_profiles pp", sql)
+        self.assertIn("pp.status='ACTIVE'", sql)
+        self.assertNotIn("referrer_number", sql)
+        self.assertNotIn("mock", sql.lower())
+
+    def test_member_directory_bad_cursor_and_missing_auth_fail_before_query(self):
+        token = _jwt({
+            "role": "dashboard_admin", "scope": ["member_directory:read"],
+            "member_directory_kinds": ["consumer"], "exp": int(time.time()) + 300,
+        })
+        malformed = _handler(
+            self.api.Handler, "/api/v1/dashboard/member-directory?kind=consumer&cursor=not-valid%3D",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro") as query_ro:
+                malformed.do_GET()
+        self.assertEqual(malformed.responses, [(400, {"error": "invalid_request"})])
+        query_ro.assert_not_called()
+
+        no_auth = _handler(self.api.Handler, "/api/v1/dashboard/member-directory?kind=consumer")
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro") as query_ro:
+                no_auth.do_GET()
+        self.assertEqual(no_auth.responses, [(401, {"error": "unauthorized"})])
+        query_ro.assert_not_called()
+
+    def test_member_photo_is_private_and_category_allowlisted(self):
+        token = _jwt({
+            "role": "dashboard_admin", "scope": ["member_directory:read"],
+            "member_directory_kinds": ["consumer"], "exp": int(time.time()) + 300,
+        })
+        photo_id = "123e4567-e89b-12d3-a456-426614174001"
+        allowed = _handler(
+            self.api.Handler, f"/api/v1/dashboard/member-directory/photos/{photo_id}",
+            {"Authorization": "Bearer " + token},
+        )
+        allowed._send_bytes = Mock()
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "_read_member_photo", return_value={
+                "member_type": "consumer", "content_type": "image/png", "content_bytes": b"PNG",
+            }) as photo_reader:
+                allowed.do_GET()
+        allowed._send_bytes.assert_called_once_with(200, "image/png", b"PNG")
+        photo_reader.assert_called_once_with(photo_id)
+
+        blocked = _handler(
+            self.api.Handler, f"/api/v1/dashboard/member-directory/photos/{photo_id}",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "_read_member_photo", return_value={
+                "member_type": "partner", "content_type": "image/png", "content_bytes": b"PNG",
+            }) as photo_reader:
+                blocked.do_GET()
+        self.assertEqual(blocked.responses, [(404, {"error": "not_found"})])
+        photo_reader.assert_called_once_with(photo_id)
+
+    def test_member_photo_query_requires_current_profile_reference(self):
+        photo_id = "123e4567-e89b-12d3-a456-426614174001"
+        connection = Mock()
+        cursor = Mock()
+        connection.cursor.return_value = cursor
+        cursor.fetchone.return_value = None
+        with patch.object(self.api, "_dashboard_db_connect", return_value=connection):
+            self.assertIsNone(self.api._read_member_photo(photo_id))
+        sql, params = cursor.execute.call_args.args
+        self.assertEqual(params, (photo_id,))
+        self.assertIn("cp.profile_photo_id=p.photo_id", sql)
+        self.assertIn("ba.status='ACTIVE'", sql)
+        self.assertIn("pp.profile_photo_id=p.photo_id AND pp.status='ACTIVE'", sql)
 
     def test_membership_registration_keeps_expiry_null_when_signup_date_is_unknown(self):
         token = _jwt({

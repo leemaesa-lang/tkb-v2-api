@@ -24,6 +24,17 @@ ACCESS_TOKEN_SECONDS = 3600
 REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60
 PUBLISH_UNIT_PRICE_WON = 1000
 MAX_REQUEST_BYTES = 65536
+MAX_PROFILE_PHOTO_BYTES = 5 * 1024 * 1024
+
+
+def _valid_profile_photo(content_type, data):
+    signatures = {
+        "image/jpeg": lambda value: value.startswith(b"\xff\xd8\xff"),
+        "image/png": lambda value: value.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/webp": lambda value: len(value) >= 12 and value[:4] == b"RIFF" and value[8:12] == b"WEBP",
+    }
+    check = signatures.get(content_type)
+    return bool(data) and len(data) <= MAX_PROFILE_PHOTO_BYTES and check is not None and check(data)
 
 
 class DatabaseCouponPinVerifier:
@@ -357,6 +368,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def send_bytes(self, status, content_type, data):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
 
     def error(self, status, code, message):
         return self.send_json(status, {"code": code, "message": message})
@@ -897,6 +918,122 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.error(503, "SERVICE_UNAVAILABLE", "주소 검색 서비스를 사용할 수 없습니다.")
 
+    def _active_business_account(self, cursor, account_id, *, lock=False):
+        cursor.execute(
+            "SELECT business_account_id FROM business_accounts "
+            "WHERE business_account_id = %s AND status = 'ACTIVE'" + (" FOR UPDATE" if lock else ""),
+            (account_id,),
+        )
+        return cursor.fetchone()
+
+    def _get_business_profile_photo(self):
+        account_id = self._actor()
+        if account_id is None:
+            return
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            if not self._active_business_account(cursor, account_id):
+                conn.rollback()
+                return self.error(404, "NOT_FOUND", "사업자 계정을 찾을 수 없습니다.")
+            cursor.execute(
+                "SELECT content_type, content_bytes FROM member_profile_photos "
+                "WHERE member_type = 'business' AND member_ref = %s LIMIT 1",
+                (account_id,),
+            )
+            photo = cursor.fetchone()
+            if not photo:
+                conn.commit()
+                return self.error(404, "NOT_FOUND", "등록된 프로필 사진이 없습니다.")
+            content_type = photo.get("content_type")
+            content_bytes = photo.get("content_bytes")
+            if not _valid_profile_photo(content_type, content_bytes):
+                conn.rollback()
+                return self.error(503, "SERVICE_UNAVAILABLE", "프로필 사진을 불러올 수 없습니다.")
+            conn.commit()
+            return self.send_bytes(200, content_type, bytes(content_bytes))
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.error(503, "SERVICE_UNAVAILABLE", "프로필 사진을 불러올 수 없습니다.")
+        finally:
+            if conn:
+                conn.close()
+
+    def _put_business_profile_photo(self):
+        account_id = self._actor()
+        if account_id is None:
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            return self.error(400, "INVALID_PROFILE_PHOTO", "사진 크기가 올바르지 않습니다.")
+        if length < 1 or length > MAX_PROFILE_PHOTO_BYTES:
+            return self.error(400, "INVALID_PROFILE_PHOTO", "사진은 5 MiB 이하의 이미지여야 합니다.")
+        content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        data = self.rfile.read(length)
+        if len(data) != length or not _valid_profile_photo(content_type, data):
+            return self.error(400, "INVALID_PROFILE_PHOTO", "JPEG, PNG 또는 WebP 이미지 바이트를 확인해 주세요.")
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            if not self._active_business_account(cursor, account_id, lock=True):
+                conn.rollback()
+                return self.error(404, "NOT_FOUND", "사업자 계정을 찾을 수 없습니다.")
+            cursor.execute(
+                "SELECT photo_id FROM member_profile_photos "
+                "WHERE member_type = 'business' AND member_ref = %s FOR UPDATE",
+                (account_id,),
+            )
+            existing = cursor.fetchone()
+            photo_id = str(existing["photo_id"]) if existing else str(uuid.uuid4())
+            cursor.execute(
+                "INSERT INTO member_profile_photos "
+                "(photo_id, member_type, member_ref, content_type, content_bytes, content_sha256, byte_length) "
+                "VALUES (%s, 'business', %s, %s, %s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE content_type = VALUES(content_type), "
+                "content_bytes = VALUES(content_bytes), content_sha256 = VALUES(content_sha256), "
+                "byte_length = VALUES(byte_length), updated_at = NOW(6)",
+                (photo_id, account_id, content_type, data, hashlib.sha256(data).hexdigest(), len(data)),
+            )
+            conn.commit()
+            return self.send_json(200, {"profilePhotoId": photo_id})
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.error(503, "SERVICE_UNAVAILABLE", "프로필 사진을 저장할 수 없습니다.")
+        finally:
+            if conn:
+                conn.close()
+
+    def _delete_business_profile_photo(self):
+        account_id = self._actor()
+        if account_id is None:
+            return
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            if not self._active_business_account(cursor, account_id, lock=True):
+                conn.rollback()
+                return self.error(404, "NOT_FOUND", "사업자 계정을 찾을 수 없습니다.")
+            cursor.execute(
+                "DELETE FROM member_profile_photos "
+                "WHERE member_type = 'business' AND member_ref = %s",
+                (account_id,),
+            )
+            conn.commit()
+            return self.send_json(200, {"deleted": True})
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.error(503, "SERVICE_UNAVAILABLE", "프로필 사진을 삭제할 수 없습니다.")
+        finally:
+            if conn:
+                conn.close()
+
     def do_GET(self):
         parsed_url = urlparse(self.path)
         path = parsed_url.path
@@ -999,6 +1136,9 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 if conn:
                     conn.close()
+
+        if path == "/api/v1/business/account/profile/photo":
+            return self._get_business_profile_photo()
         wallet_lots_match = re.fullmatch(
             r"/api/v1/dashboard/stores/([^/]+)/wallet/lots", path
         )
@@ -1268,6 +1408,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self):
         path = urlparse(self.path).path
+        if path == "/api/v1/business/account/profile/photo":
+            return self._put_business_profile_photo()
         profile_match = re.fullmatch(r"/api/v1/business/stores/([^/]+)/profile", path)
         if not profile_match:
             return self.send_json(404, {"error": "not_found"})
@@ -2307,6 +2449,12 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args):
         # Avoid emitting request headers or credentials through the default access logger.
         pass
+
+    def do_DELETE(self):
+        path = urlparse(self.path).path
+        if path == "/api/v1/business/account/profile/photo":
+            return self._delete_business_profile_photo()
+        return self.send_json(404, {"error": "not_found"})
 
 
 if __name__ == "__main__":

@@ -11,6 +11,10 @@ STAGING_GUEST_STORE_PUBLIC_ID = "stg-store-0001"
 STAGING_GUEST_BUSINESS_ACCOUNT_ID = "stg-biz-0001"
 STAGING_GUEST_TTL_SECONDS = 900
 
+PROFILE_MAX_BODY_BYTES = 8192
+PROFILE_PHOTO_MAX_BYTES = 5 * 1024 * 1024
+PROFILE_PHOTO_TYPES = {"image/jpeg", "image/png", "image/webp"}
+
 
 class InternalGuestUnavailable(RuntimeError):
     pass
@@ -357,12 +361,51 @@ def _search_addresses(handler, raw_query):
     except Exception:
         return handler.send_json(503, {"error": "service_unavailable"})
 
+def _consumer_profile_dto(row):
+    regions = row.get("favorite_regions_json", [])
+    if isinstance(regions, str):
+        regions = json.loads(regions)
+    if not isinstance(regions, list) or any(not isinstance(item, str) for item in regions):
+        raise ValueError("invalid stored profile")
+    return {
+        "nickname": row["nickname"],
+        "favoriteRegions": regions,
+        "profilePhotoId": str(row["profile_photo_id"]) if row.get("profile_photo_id") else None,
+    }
+
+
+def _valid_profile_photo(content_type, photo_bytes):
+    if not isinstance(photo_bytes, (bytes, bytearray)) or not 1 <= len(photo_bytes) <= PROFILE_PHOTO_MAX_BYTES:
+        return False
+    sample = bytes(photo_bytes)
+    if content_type == "image/jpeg":
+        return sample.startswith(b"\xff\xd8\xff")
+    if content_type == "image/png":
+        return sample.startswith(b"\x89PNG\r\n\x1a\n")
+    if content_type == "image/webp":
+        return len(sample) >= 12 and sample.startswith(b"RIFF") and sample[8:12] == b"WEBP"
+    return False
+
 
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, code, data):
         body = json.dumps(data, ensure_ascii=False, default=str).encode()
         self.send_response(code); self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.end_headers(); self.wfile.write(body)
+
+    def send_bytes(self, code, content_type, data):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        self.end_headers()
+        self.wfile.write(data)
 
     def body(self):
         n = int(self.headers.get("Content-Length", "0"))
@@ -588,6 +631,63 @@ class Handler(BaseHTTPRequestHandler):
                 if conn:
                     try: conn.close()
                     except Exception: pass
+        if path == "/api/v1/me/profile":
+            conn = None; cur = None
+            try:
+                conn = db()
+                cur = conn.cursor(dictionary=True)
+                cur.execute(
+                    "SELECT nickname, favorite_regions_json, profile_photo_id "
+                    "FROM consumer_profiles WHERE consumer_ref=%s LIMIT 1",
+                    (consumer_ref,),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                return self.send_json(200, {"profile": _consumer_profile_dto(row) if row else None})
+            except Exception:
+                if conn:
+                    try: conn.rollback()
+                    except Exception: pass
+                return self.send_json(503, {"error": "service_unavailable"})
+            finally:
+                if cur:
+                    try: cur.close()
+                    except Exception: pass
+                if conn:
+                    try: conn.close()
+                    except Exception: pass
+        if path == "/api/v1/me/profile/photo":
+            conn = None; cur = None
+            try:
+                conn = db()
+                cur = conn.cursor(dictionary=True)
+                cur.execute(
+                    "SELECT p.content_type, p.content_bytes FROM consumer_profiles cp "
+                    "JOIN member_profile_photos p ON p.photo_id=cp.profile_photo_id "
+                    "AND p.member_type='consumer' AND p.member_ref=cp.consumer_ref "
+                    "WHERE cp.consumer_ref=%s LIMIT 1",
+                    (consumer_ref,),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                if not row:
+                    return self.send_json(404, {"error": "not_found"})
+                content_type, photo_bytes = row.get("content_type"), row.get("content_bytes")
+                if content_type not in PROFILE_PHOTO_TYPES or not _valid_profile_photo(content_type, photo_bytes):
+                    return self.send_json(503, {"error": "service_unavailable"})
+                return self.send_bytes(200, content_type, bytes(photo_bytes))
+            except Exception:
+                if conn:
+                    try: conn.rollback()
+                    except Exception: pass
+                return self.send_json(503, {"error": "service_unavailable"})
+            finally:
+                if cur:
+                    try: cur.close()
+                    except Exception: pass
+                if conn:
+                    try: conn.close()
+                    except Exception: pass
         if path != "/api/v1/coupons":
             return self.send_json(404, {"error": "not_found"})
         conn = db()
@@ -621,6 +721,149 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             conn.rollback(); self.send_json(500, {"error": "internal_error"})
         finally: conn.close()
+
+    def do_PUT(self):
+        path = urlparse(self.path).path
+        if path not in {"/api/v1/me/profile", "/api/v1/me/profile/photo"}:
+            return self.send_json(404, {"error": "not_found"})
+        try: consumer_ref = actor(self)
+        except Exception: return self.send_json(401, {"error": "unauthorized"})
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except (TypeError, ValueError):
+            return self.send_json(400, {"error": "invalid_request"})
+        if path == "/api/v1/me/profile":
+            if content_length < 1 or content_length > PROFILE_MAX_BODY_BYTES:
+                return self.send_json(400, {"error": "invalid_request"})
+            try:
+                payload = json.loads(self.rfile.read(content_length).decode("utf-8"))
+                if (not isinstance(payload, dict) or set(payload) != {"nickname", "favoriteRegions"}
+                        or not isinstance(payload.get("nickname"), str)
+                        or not isinstance(payload.get("favoriteRegions"), list)):
+                    raise ValueError("invalid profile")
+                nickname = payload["nickname"].strip()
+                regions = payload["favoriteRegions"]
+                if (not nickname or len(nickname) > 80 or any(ord(char) < 32 for char in nickname)
+                        or len(regions) > 20 or any(not isinstance(item, str) or not item.strip()
+                        or len(item) > 80 or any(ord(char) < 32 for char in item) for item in regions)
+                        or len(set(regions)) != len(regions)):
+                    raise ValueError("invalid profile")
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
+                return self.send_json(400, {"error": "invalid_request"})
+            conn = None; cur = None
+            try:
+                conn = db()
+                cur = conn.cursor(dictionary=True)
+                cur.execute(
+                    "INSERT INTO consumer_profiles (consumer_ref, nickname, favorite_regions_json) "
+                    "VALUES (%s, %s, %s) ON DUPLICATE KEY UPDATE nickname=VALUES(nickname), "
+                    "favorite_regions_json=VALUES(favorite_regions_json)",
+                    (consumer_ref, nickname, json.dumps(regions, ensure_ascii=False)),
+                )
+                cur.execute(
+                    "SELECT nickname, favorite_regions_json, profile_photo_id "
+                    "FROM consumer_profiles WHERE consumer_ref=%s LIMIT 1",
+                    (consumer_ref,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    conn.rollback()
+                    return self.send_json(503, {"error": "service_unavailable"})
+                conn.commit()
+                return self.send_json(200, {"profile": _consumer_profile_dto(row)})
+            except Exception:
+                if conn:
+                    try: conn.rollback()
+                    except Exception: pass
+                return self.send_json(503, {"error": "service_unavailable"})
+            finally:
+                if cur:
+                    try: cur.close()
+                    except Exception: pass
+                if conn:
+                    try: conn.close()
+                    except Exception: pass
+
+        content_type = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if (content_length < 1 or content_length > PROFILE_PHOTO_MAX_BYTES
+                or content_type not in PROFILE_PHOTO_TYPES):
+            return self.send_json(400, {"error": "invalid_profile_photo"})
+        photo_bytes = self.rfile.read(content_length)
+        if len(photo_bytes) != content_length or not _valid_profile_photo(content_type, photo_bytes):
+            return self.send_json(400, {"error": "invalid_profile_photo"})
+        conn = None; cur = None
+        try:
+            conn = db()
+            cur = conn.cursor(dictionary=True)
+            cur.execute(
+                "SELECT profile_photo_id FROM consumer_profiles WHERE consumer_ref=%s LIMIT 1 FOR UPDATE",
+                (consumer_ref,),
+            )
+            profile = cur.fetchone()
+            if not profile:
+                conn.rollback()
+                return self.send_json(409, {"error": "profile_required"})
+            photo_id = str(profile.get("profile_photo_id") or uuid.uuid4())
+            digest = hashlib.sha256(photo_bytes).hexdigest()
+            cur.execute(
+                "INSERT INTO member_profile_photos "
+                "(photo_id, member_type, member_ref, content_type, content_bytes, content_sha256, byte_length) "
+                "VALUES (%s, 'consumer', %s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE "
+                "photo_id=VALUES(photo_id), content_type=VALUES(content_type), "
+                "content_bytes=VALUES(content_bytes), content_sha256=VALUES(content_sha256), "
+                "byte_length=VALUES(byte_length)",
+                (photo_id, consumer_ref, content_type, photo_bytes, digest, len(photo_bytes)),
+            )
+            cur.execute(
+                "UPDATE consumer_profiles SET profile_photo_id=%s WHERE consumer_ref=%s",
+                (photo_id, consumer_ref),
+            )
+            conn.commit()
+            return self.send_json(200, {"profilePhotoId": photo_id})
+        except Exception:
+            if conn:
+                try: conn.rollback()
+                except Exception: pass
+            return self.send_json(503, {"error": "service_unavailable"})
+        finally:
+            if cur:
+                try: cur.close()
+                except Exception: pass
+            if conn:
+                try: conn.close()
+                except Exception: pass
+
+    def do_DELETE(self):
+        if urlparse(self.path).path != "/api/v1/me/profile/photo":
+            return self.send_json(404, {"error": "not_found"})
+        try: consumer_ref = actor(self)
+        except Exception: return self.send_json(401, {"error": "unauthorized"})
+        conn = None; cur = None
+        try:
+            conn = db()
+            cur = conn.cursor()
+            cur.execute(
+                "UPDATE consumer_profiles SET profile_photo_id=NULL WHERE consumer_ref=%s",
+                (consumer_ref,),
+            )
+            cur.execute(
+                "DELETE FROM member_profile_photos WHERE member_type='consumer' AND member_ref=%s",
+                (consumer_ref,),
+            )
+            conn.commit()
+            return self.send_json(200, {"deleted": True})
+        except Exception:
+            if conn:
+                try: conn.rollback()
+                except Exception: pass
+            return self.send_json(503, {"error": "service_unavailable"})
+        finally:
+            if cur:
+                try: cur.close()
+                except Exception: pass
+            if conn:
+                try: conn.close()
+                except Exception: pass
 
     def do_POST(self):
         path = urlparse(self.path).path

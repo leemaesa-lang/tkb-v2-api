@@ -19,6 +19,8 @@ DASHBOARD_LOGIN_WINDOW_SECONDS = 300
 DASHBOARD_LOGIN_MAX_FAILURES = 5
 DASHBOARD_LOGIN_MAX_BODY_BYTES = 4096
 DASHBOARD_MEMBERSHIP_MAX_BODY_BYTES = 8192
+MEMBER_DIRECTORY_KINDS = {"consumer", "business", "partner"}
+MEMBER_DIRECTORY_MAX_PAGE_SIZE = 100
 _dashboard_login_failures = {}
 _dashboard_login_lock = threading.Lock()
 
@@ -207,6 +209,18 @@ def _parse_optional_allowlist(name, allowed_store_ids=None):
     return items
 
 
+def _parse_member_directory_kinds(name="DASHBOARD_ADMIN_MEMBER_DIRECTORY_READ_KINDS"):
+    raw = os.environ.get(name)
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    items = [item.strip().lower() for item in raw.split(",")]
+    if (not items or len(items) > len(MEMBER_DIRECTORY_KINDS)
+            or any(item not in MEMBER_DIRECTORY_KINDS for item in items)
+            or len(set(items)) != len(items)):
+        return []
+    return items
+
+
 def _dashboard_admin_write_allowlists(store_ids):
     return {
         "membership_read_store_public_ids": _parse_optional_allowlist(
@@ -224,6 +238,7 @@ def _dashboard_admin_write_allowlists(store_ids):
         "wallet_read_store_public_ids": _parse_optional_allowlist(
             "DASHBOARD_ADMIN_WALLET_READ_STORE_PUBLIC_IDS", set(store_ids)
         ),
+        "member_directory_kinds": _parse_member_directory_kinds(),
     }
 
 
@@ -275,6 +290,113 @@ def _dashboard_db_connect():
         host=settings["DB_HOST"], port=int(settings["DB_PORT"]), user=settings["DB_USER"],
         password=settings["DB_PASS"], database=settings["DB_NAME"], autocommit=False,
     )
+
+
+def _decode_member_cursor(value):
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str) or len(value) > 512 or not re.fullmatch(r"[A-Za-z0-9_-]+", value):
+        raise ValueError("invalid cursor")
+    try:
+        decoded = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("invalid cursor") from exc
+    if not decoded or len(decoded) > 191 or any(ord(char) < 32 for char in decoded):
+        raise ValueError("invalid cursor")
+    return decoded
+
+
+def _encode_member_cursor(value):
+    return base64.urlsafe_b64encode(str(value).encode("utf-8")).rstrip(b"=").decode("ascii")
+
+
+def _member_directory_query(kind, cursor, limit):
+    cursor_clause = ""
+    if cursor is not None:
+        cursor_clause = " AND member_ref > " + _sql_text(cursor)
+    if kind == "consumer":
+        return (
+            "SELECT JSON_OBJECT('id', cp.consumer_ref, 'kind', 'consumer', 'name', cp.nickname, "
+            "'age', NULL, 'birthDate', NULL, 'gender', NULL, 'phone', NULL, 'region', NULL, "
+            "'industry', NULL, 'status', 'active', 'photoId', cp.profile_photo_id, "
+            "'updatedAt', DATE_FORMAT(cp.updated_at, '%Y-%m-%dT%H:%i:%s.%fZ')) "
+            "FROM consumer_profiles cp WHERE 1=1" + cursor_clause.replace("member_ref", "cp.consumer_ref") +
+            " ORDER BY cp.consumer_ref LIMIT " + str(limit + 1) + ";"
+        )
+    if kind == "business":
+        return (
+            "SELECT JSON_OBJECT('id', ba.business_account_id, 'kind', 'business', "
+            "'name', (SELECT NULLIF(TRIM(so.representative), '') FROM store_ownerships so "
+            "WHERE so.business_account_id=ba.business_account_id AND so.status='ACTIVE' "
+            "ORDER BY so.store_public_id LIMIT 1), 'age', NULL, 'birthDate', NULL, 'gender', NULL, "
+            "'phone', (SELECT COALESCE(NULLIF(TRIM(so.owner_phone), ''), NULLIF(TRIM(so.phone), '')) "
+            "FROM store_ownerships so WHERE so.business_account_id=ba.business_account_id "
+            "AND so.status='ACTIVE' ORDER BY so.store_public_id LIMIT 1), 'region', NULL, "
+            "'industry', (SELECT COALESCE(NULLIF(TRIM(so.business_kind), ''), "
+            "NULLIF(TRIM(so.business_type), ''), NULLIF(TRIM(so.industry), '')) "
+            "FROM store_ownerships so WHERE so.business_account_id=ba.business_account_id "
+            "AND so.status='ACTIVE' ORDER BY so.store_public_id LIMIT 1), "
+            "'status', LOWER(ba.status), 'photoId', (SELECT p.photo_id FROM member_profile_photos p "
+            "WHERE p.member_type='business' AND p.member_ref=ba.business_account_id LIMIT 1), "
+            "'updatedAt', NULL) FROM business_accounts ba WHERE ba.status='ACTIVE' "
+            "AND EXISTS (SELECT 1 FROM store_ownerships so WHERE so.business_account_id=ba.business_account_id "
+            "AND so.status='ACTIVE')" + cursor_clause.replace("member_ref", "ba.business_account_id") +
+            " ORDER BY ba.business_account_id LIMIT " + str(limit + 1) + ";"
+        )
+    if kind == "partner":
+        return (
+            "SELECT JSON_OBJECT('id', pp.partner_ref, 'kind', 'partner', 'name', pp.display_name, "
+            "'age', pp.age, 'birthDate', NULL, 'gender', pp.gender, 'phone', pp.phone, "
+            "'region', pp.region, 'industry', pp.industry, 'status', LOWER(pp.status), "
+            "'photoId', pp.profile_photo_id, "
+            "'updatedAt', DATE_FORMAT(pp.updated_at, '%Y-%m-%dT%H:%i:%s.%fZ')) "
+            "FROM partner_profiles pp WHERE pp.status='ACTIVE'" +
+            cursor_clause.replace("member_ref", "pp.partner_ref") +
+            " ORDER BY pp.partner_ref LIMIT " + str(limit + 1) + ";"
+        )
+    raise ValueError("invalid member kind")
+
+
+def _read_member_photo(photo_id):
+    connection = None
+    cursor = None
+    try:
+        connection = _dashboard_db_connect()
+        cursor = connection.cursor(dictionary=True)
+        cursor.execute(
+            "SELECT p.member_type, p.content_type, p.content_bytes FROM member_profile_photos p "
+            "WHERE p.photo_id=%s AND ("
+            "(p.member_type='consumer' AND EXISTS (SELECT 1 FROM consumer_profiles cp "
+            "WHERE cp.consumer_ref=p.member_ref AND cp.profile_photo_id=p.photo_id)) OR "
+            "(p.member_type='business' AND EXISTS (SELECT 1 FROM business_accounts ba "
+            "JOIN store_ownerships so ON so.business_account_id=ba.business_account_id "
+            "WHERE ba.business_account_id=p.member_ref AND ba.status='ACTIVE' AND so.status='ACTIVE')) OR "
+            "(p.member_type='partner' AND EXISTS (SELECT 1 FROM partner_profiles pp "
+            "WHERE pp.partner_ref=p.member_ref AND pp.profile_photo_id=p.photo_id AND pp.status='ACTIVE'))"
+            ") LIMIT 1",
+            (photo_id,),
+        )
+        row = cursor.fetchone()
+        connection.commit()
+        return row
+    except Exception:
+        if connection is not None:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+        raise
+    finally:
+        if cursor is not None:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:
+                pass
 
 
 def _write_membership(member_type, member_id, signup_at, promotion_days, expires_at, store_ids=None):
@@ -457,6 +579,7 @@ def _dashboard_issue_token(secret, store_ids, now=None, write_allowlists=None):
         "membership_write_consumer_refs": [],
         "wallet_write_store_public_ids": [],
         "wallet_read_store_public_ids": [],
+        "member_directory_kinds": [],
     }
     scopes = ["coupon_aggregate:read"]
     if write_allowlists["membership_read_store_public_ids"]:
@@ -468,6 +591,9 @@ def _dashboard_issue_token(secret, store_ids, now=None, write_allowlists=None):
         scopes.append("wallet:read")
     if write_allowlists["wallet_write_store_public_ids"]:
         scopes.append("wallet:write")
+    member_directory_kinds = write_allowlists.get("member_directory_kinds", [])
+    if member_directory_kinds:
+        scopes.append("member_directory:read")
     claims = {
         "role": "dashboard_admin",
         "scope": scopes,
@@ -477,6 +603,7 @@ def _dashboard_issue_token(secret, store_ids, now=None, write_allowlists=None):
         "membership_write_consumer_refs": write_allowlists["membership_write_consumer_refs"],
         "wallet_read_store_public_ids": write_allowlists["wallet_read_store_public_ids"],
         "wallet_write_store_public_ids": write_allowlists["wallet_write_store_public_ids"],
+        "member_directory_kinds": member_directory_kinds,
         "sub": "dashboard-admin",
         "iat": issued_at,
         "exp": issued_at + DASHBOARD_TOKEN_TTL_SECONDS,
@@ -515,6 +642,83 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Access-Control-Max-Age", "600")
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_bytes(self, code, content_type, body):
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        allowed_origin = _dashboard_cors_origin(self.headers)
+        if allowed_origin:
+            self.send_header("Access-Control-Allow-Origin", allowed_origin)
+            self.send_header("Vary", "Origin")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _member_directory(self, path):
+        photo_match = re.fullmatch(r"/api/v1/dashboard/member-directory/photos/([0-9a-fA-F-]{36})", path)
+        is_list = path == "/api/v1/dashboard/member-directory"
+        if not is_list and not photo_match:
+            return None
+        try:
+            claims = _dashboard_bearer_claims(self.headers, "member_directory:read")
+        except RuntimeError:
+            return self._send(503, {"error": "auth_unavailable"})
+        except PermissionError:
+            return self._send(403, {"error": "forbidden"})
+        except Exception:
+            return self._send(401, {"error": "unauthorized"})
+        allowed_kinds = claims.get("member_directory_kinds")
+        if (not isinstance(allowed_kinds, list)
+                or any(kind not in MEMBER_DIRECTORY_KINDS for kind in allowed_kinds)):
+            return self._send(403, {"error": "forbidden"})
+        if photo_match:
+            try:
+                row = _read_member_photo(photo_match.group(1).lower())
+            except Exception:
+                return self._send(503, {"error": "service_unavailable"})
+            if not row or row.get("member_type") not in allowed_kinds:
+                return self._send(404, {"error": "not_found"})
+            content_type = row.get("content_type")
+            photo_bytes = row.get("content_bytes")
+            if (content_type not in {"image/jpeg", "image/png", "image/webp"}
+                    or not isinstance(photo_bytes, (bytes, bytearray)) or not photo_bytes):
+                return self._send(503, {"error": "service_unavailable"})
+            return self._send_bytes(200, content_type, bytes(photo_bytes))
+
+        params = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        if set(params) - {"kind", "limit", "cursor"} or any(len(values) != 1 for values in params.values()):
+            return self._send(400, {"error": "invalid_request"})
+        kind_values = params.get("kind", [])
+        kind = kind_values[0] if kind_values else ""
+        if kind not in MEMBER_DIRECTORY_KINDS:
+            return self._send(400, {"error": "invalid_request"})
+        if kind not in allowed_kinds:
+            return self._send(403, {"error": "forbidden"})
+        limit_values = params.get("limit", ["50"])
+        if not re.fullmatch(r"[0-9]{1,3}", limit_values[0]):
+            return self._send(400, {"error": "invalid_request"})
+        limit = int(limit_values[0])
+        if not 1 <= limit <= MEMBER_DIRECTORY_MAX_PAGE_SIZE:
+            return self._send(400, {"error": "invalid_request"})
+        try:
+            cursor = _decode_member_cursor(params.get("cursor", [None])[0])
+        except ValueError:
+            return self._send(400, {"error": "invalid_request"})
+        try:
+            rows = query_ro(_member_directory_query(kind, cursor, limit))
+            members = [json.loads(row[0]) for row in rows]
+            if any(not isinstance(member, dict) or member.get("kind") != kind for member in members):
+                raise ValueError("invalid member directory row")
+            has_more = len(members) > limit
+            members = members[:limit]
+            next_cursor = _encode_member_cursor(members[-1]["id"]) if has_more and members else None
+            return self._send(200, {"members": members, "nextCursor": next_cursor})
+        except Exception:
+            return self._send(503, {"error": "service_unavailable"})
 
     def _error(self, status, code, message):
         return self._send(status, {"code": code, "message": message})
@@ -914,6 +1118,9 @@ class Handler(BaseHTTPRequestHandler):
                     "GROUP BY c.id, c.coupon_public_id, c.title, c.status ORDER BY c.created_at DESC;"
                 )
                 return self._send(200, {"coupons": [json.loads(row[0]) for row in rows]})
+            if path == "/api/v1/dashboard/member-directory" or re.fullmatch(
+                    r"/api/v1/dashboard/member-directory/photos/[0-9a-fA-F-]{36}", path):
+                return self._member_directory(path)
             if not match:
                 return self._send(404, {"ok": False, "error": "not_found"})
             try:
