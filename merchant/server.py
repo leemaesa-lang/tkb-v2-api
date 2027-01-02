@@ -4,6 +4,7 @@
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import mysql.connector
 
 ENV_PATH = os.environ.get("MERCHANT_ENV_PATH", "/opt/tkb-v2/merchant/.env")
 ALLOWED_KEYS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_PASS", "DB_NAME", "APP_PORT"}
+OPTIONAL_KEYS = {"APP_ENV", "STAGING_GUEST_ENABLED"}
 ACCESS_TOKEN_SECONDS = 3600
 REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60
 PUBLISH_UNIT_PRICE_WON = 1000
@@ -54,7 +56,7 @@ def load_config():
                 continue
             key, value = line.split("=", 1)
             key, value = key.strip(), value.strip()
-            if key not in ALLOWED_KEYS:
+            if key not in ALLOWED_KEYS | OPTIONAL_KEYS:
                 continue
             if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
                 value = value[1:-1]
@@ -72,6 +74,49 @@ def load_config():
 
 CFG = load_config()
 APP_PORT = int(CFG["APP_PORT"])
+STAGING_GUEST_PATH = "/api/v1/staging/business/guest-session"
+STAGING_GUEST_STORE_PUBLIC_ID = "stg-store-0001"
+STAGING_GUEST_BUSINESS_ACCOUNT_ID = "stg-biz-0001"
+STAGING_GUEST_TTL_SECONDS = 900
+STAGING_GUEST_ALLOWED_NETWORK = ipaddress.ip_network("182.209.186.56/32")
+
+
+def _staging_guest_request_allowed(handler):
+    if (os.getenv("APP_ENV", CFG.get("APP_ENV", "")) != "staging"
+            or CFG.get("DB_NAME") != "tkb_v2_staging"
+            or os.getenv("STAGING_GUEST_ENABLED", CFG.get("STAGING_GUEST_ENABLED", "")).lower() != "true"):
+        return False
+    peer = getattr(handler, "client_address", ("", 0))[0]
+    forwarded_proto = handler.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
+    if peer not in {"127.0.0.1", "::1"} or forwarded_proto != "https":
+        return False
+    raw_ip = handler.headers.get("X-Real-IP", "").strip()
+    if not raw_ip or "," in raw_ip:
+        return False
+    try:
+        client_ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    return client_ip in STAGING_GUEST_ALLOWED_NETWORK
+
+
+def _staging_guest_store_ref(cursor):
+    cursor.execute(
+        "SELECT so.merchant_ref FROM store_ownerships so "
+        "JOIN business_accounts ba ON ba.business_account_id=so.business_account_id "
+        "WHERE so.store_public_id=%s AND so.business_account_id=%s "
+        "AND so.status='ACTIVE' AND ba.status='ACTIVE' LIMIT 1",
+        (STAGING_GUEST_STORE_PUBLIC_ID, STAGING_GUEST_BUSINESS_ACCOUNT_ID),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return None
+    merchant_ref = row["merchant_ref"]
+    cursor.execute("SELECT COUNT(*) AS store_count FROM store_ownerships WHERE merchant_ref=%s", (merchant_ref,))
+    count = cursor.fetchone()
+    if not count or int(count["store_count"]) != 1:
+        return None
+    return merchant_ref
 
 
 def db():
@@ -102,7 +147,7 @@ def _encode_segment(value):
     return _b64url_encode(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
-def _issue_access_token(account_id):
+def _issue_access_token(account_id, *, staging_guest_store_public_id=None):
     secret = _jwt_secret()
     now = int(time.time())
     header = {"alg": "HS256", "typ": "JWT"}
@@ -110,6 +155,10 @@ def _issue_access_token(account_id):
         "sub": str(account_id), "role": "business", "iat": now,
         "exp": now + ACCESS_TOKEN_SECONDS, "jti": _b64url_encode(os.urandom(16)),
     }
+    if staging_guest_store_public_id is not None:
+        claims["staging_guest"] = True
+        claims["store_public_id"] = staging_guest_store_public_id
+        claims["exp"] = now + STAGING_GUEST_TTL_SECONDS
     signing_input = _encode_segment(header) + "." + _encode_segment(claims)
     signature = hmac.new(secret, signing_input.encode("ascii"), hashlib.sha256).digest()
     return signing_input + "." + _b64url_encode(signature)
@@ -140,6 +189,19 @@ def actor(handler):
     if (claims.get("role") != "business" or expires <= int(time.time())
             or not isinstance(account_id, str) or not account_id or len(account_id) > 36):
         raise ValueError("unauthorized")
+    if claims.get("staging_guest") is True:
+        try:
+            issued = int(claims.get("iat", 0))
+        except (TypeError, ValueError):
+            raise ValueError("unauthorized") from None
+        store_public_id = claims.get("store_public_id")
+        if (store_public_id != STAGING_GUEST_STORE_PUBLIC_ID
+                or account_id != STAGING_GUEST_BUSINESS_ACCOUNT_ID
+                or expires - issued > STAGING_GUEST_TTL_SECONDS
+                or issued > int(time.time()) + 60
+                or not _staging_guest_request_allowed(handler)):
+            raise ValueError("unauthorized")
+        handler._staging_guest_store_public_id = STAGING_GUEST_STORE_PUBLIC_ID
     return account_id
 
 
@@ -411,6 +473,9 @@ class Handler(BaseHTTPRequestHandler):
         return bool(verifier.verify(cursor, store, pin))
 
     def _owned_store(self, cursor, account_id, store_public_id, *, lock=False):
+        guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
+        if guest_store_id and store_public_id != guest_store_id:
+            return None
         suffix = " FOR UPDATE" if lock else ""
         cursor.execute(
             "SELECT so.store_public_id, so.business_account_id, so.merchant_ref, so.store_name, so.industry, so.phone, so.status, "
@@ -425,7 +490,16 @@ class Handler(BaseHTTPRequestHandler):
             "AND so.status = 'ACTIVE' AND ba.status = 'ACTIVE'" + suffix,
             (account_id, store_public_id),
         )
-        return cursor.fetchone()
+        store = cursor.fetchone()
+        if store and guest_store_id:
+            cursor.execute(
+                "SELECT COUNT(*) AS store_count FROM store_ownerships WHERE merchant_ref=%s",
+                (store["merchant_ref"],),
+            )
+            count = cursor.fetchone()
+            if not count or int(count["store_count"]) != 1:
+                return None
+        return store
 
     def _store_profile_dto(self, row):
         return {
@@ -663,14 +737,25 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 conn = db()
                 cursor = conn.cursor(dictionary=True)
-                cursor.execute(
-                    "SELECT so.store_public_id, so.store_name, so.industry, so.phone, so.status "
-                    "FROM store_ownerships AS so "
-                    "JOIN business_accounts AS ba ON ba.business_account_id = so.business_account_id "
-                    "WHERE so.business_account_id = %s AND so.status = 'ACTIVE' AND ba.status = 'ACTIVE' "
-                    "ORDER BY store_public_id",
-                    (account_id,),
-                )
+                guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
+                if guest_store_id:
+                    cursor.execute(
+                        "SELECT so.store_public_id, so.store_name, so.industry, so.phone, so.status "
+                        "FROM store_ownerships AS so "
+                        "JOIN business_accounts AS ba ON ba.business_account_id = so.business_account_id "
+                        "WHERE so.business_account_id = %s AND so.store_public_id = %s "
+                        "AND so.status = 'ACTIVE' AND ba.status = 'ACTIVE' ORDER BY store_public_id",
+                        (account_id, guest_store_id),
+                    )
+                else:
+                    cursor.execute(
+                        "SELECT so.store_public_id, so.store_name, so.industry, so.phone, so.status "
+                        "FROM store_ownerships AS so "
+                        "JOIN business_accounts AS ba ON ba.business_account_id = so.business_account_id "
+                        "WHERE so.business_account_id = %s AND so.status = 'ACTIVE' AND ba.status = 'ACTIVE' "
+                        "ORDER BY store_public_id",
+                        (account_id,),
+                    )
                 rows = cursor.fetchall()
                 cursor.close()
                 conn.commit()
@@ -825,6 +910,35 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == STAGING_GUEST_PATH:
+            if not _staging_guest_request_allowed(self):
+                return self.error(403, "GUEST_UNAVAILABLE", "스테이징 게스트 기능을 사용할 수 없습니다.")
+            if self.headers.get("Content-Length", "0") not in {"", "0"}:
+                return self.error(400, "INVALID_REQUEST", "요청 본문은 비워야 합니다.")
+            conn = None
+            try:
+                conn = db()
+                cursor = conn.cursor(dictionary=True)
+                if not _staging_guest_store_ref(cursor):
+                    conn.rollback()
+                    return self.error(503, "GUEST_UNAVAILABLE", "테스트 매장 상태를 확인할 수 없습니다.")
+                conn.commit()
+                token = _issue_access_token(
+                    STAGING_GUEST_BUSINESS_ACCOUNT_ID,
+                    staging_guest_store_public_id=STAGING_GUEST_STORE_PUBLIC_ID,
+                )
+                return self.send_json(200, {
+                    "accessToken": token, "tokenType": "Bearer",
+                    "expiresInSeconds": STAGING_GUEST_TTL_SECONDS,
+                    "storePublicId": STAGING_GUEST_STORE_PUBLIC_ID,
+                })
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.error(503, "GUEST_UNAVAILABLE", "스테이징 게스트 세션을 발급할 수 없습니다.")
+            finally:
+                if conn:
+                    conn.close()
         if path in {
             "/api/v1/business/auth/login", "/api/v1/business/auth/refresh",
             "/api/v1/business/auth/logout", "/api/v1/business/account/withdraw",
@@ -993,6 +1107,8 @@ class Handler(BaseHTTPRequestHandler):
         account_id = self._actor()
         if account_id is None:
             return
+        if getattr(self, "_staging_guest_store_public_id", None):
+            return self.error(403, "GUEST_SCOPE_DENIED", "게스트 세션에서 계정 변경은 허용되지 않습니다.")
         conn = None
         try:
             conn = db()

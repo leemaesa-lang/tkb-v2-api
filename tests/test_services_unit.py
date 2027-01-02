@@ -220,6 +220,114 @@ class ConsumerApiTests(unittest.TestCase):
         handler.send_json.assert_called_once_with(200, {"ok": True})
         db.assert_not_called()
 
+    def test_staging_guest_requires_enablement_exact_ip_and_https_proxy(self):
+        handler = _handler(
+            self.api.Handler, self.api.STAGING_GUEST_PATH,
+            {"X-Forwarded-Proto": "https", "X-Real-IP": "182.209.186.56"},
+        )
+        base = {"APP_ENV": "staging", "DB_NAME": "tkb_v2_staging"}
+        with patch.dict(os.environ, base, clear=True):
+            self.assertFalse(self.api._staging_guest_request_allowed(handler))
+        with patch.dict(os.environ, {**base, "STAGING_GUEST_ENABLED": "true"}, clear=True):
+            self.assertTrue(self.api._staging_guest_request_allowed(handler))
+            handler.headers["X-Real-IP"] = "182.209.186.57"
+            self.assertFalse(self.api._staging_guest_request_allowed(handler))
+            handler.headers["X-Real-IP"] = "182.209.186.56, 10.0.0.1"
+            self.assertFalse(self.api._staging_guest_request_allowed(handler))
+            handler.headers["X-Real-IP"] = "182.209.186.56"
+            handler.headers["X-Forwarded-Proto"] = "http"
+            self.assertFalse(self.api._staging_guest_request_allowed(handler))
+
+    def test_staging_guest_session_is_disabled_by_default_without_database_access(self):
+        handler = _handler(
+            self.api.Handler, self.api.STAGING_GUEST_PATH,
+            {"X-Forwarded-Proto": "https", "X-Real-IP": "182.209.186.56"},
+        )
+        with patch.dict(os.environ, {"APP_ENV": "staging", "DB_NAME": "tkb_v2_staging"}, clear=True):
+            with patch.object(self.api, "db") as db:
+                handler.do_POST()
+        handler.send_json.assert_called_once_with(403, {"error": "guest_unavailable"})
+        db.assert_not_called()
+
+    def test_staging_guest_session_issues_900_second_token_for_unique_active_store(self):
+        handler = _handler(
+            self.api.Handler, self.api.STAGING_GUEST_PATH,
+            {"X-Forwarded-Proto": "https", "X-Real-IP": "182.209.186.56"},
+        )
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"store_public_id": "stg-store-0001", "merchant_ref": "stg-mref-0001"},
+            {"store_count": 1},
+        ]
+        connection = Mock(); connection.cursor.return_value = cursor
+        env = {
+            "APP_ENV": "staging", "DB_NAME": "tkb_v2_staging",
+            "STAGING_GUEST_ENABLED": "true", "CONSUMER_JWT_SECRET": TEST_SECRET,
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        status, response = handler.responses[0]
+        self.assertEqual(status, 200)
+        claims = _decode_jwt_segment(response["access_token"].split(".")[1])
+        self.assertEqual(claims["store_public_id"], "stg-store-0001")
+        self.assertEqual(claims["exp"] - claims["iat"], 900)
+        self.assertTrue(claims["staging_guest"])
+        self.assertEqual(cursor.execute.call_args_list[0].args[1], ("stg-store-0001", "stg-biz-0001"))
+        connection.commit.assert_called_once()
+
+    def test_staging_guest_coupon_list_is_filtered_by_store_public_id(self):
+        now = int(time.time())
+        token = _jwt({
+            "role": "consumer", "consumer_ref": "stg-guest-unit",
+            "staging_guest": True, "store_public_id": "stg-store-0001",
+            "iat": now, "exp": now + 900,
+        })
+        handler = _handler(
+            self.api.Handler, "/api/v1/coupons",
+            {"Authorization": "Bearer " + token, "X-Forwarded-Proto": "https",
+             "X-Real-IP": "182.209.186.56"},
+        )
+        cursor = Mock(); cursor.fetchall.return_value = []
+        connection = Mock(); connection.cursor.return_value = cursor
+        env = {
+            "CONSUMER_JWT_SECRET": TEST_SECRET, "APP_ENV": "staging",
+            "DB_NAME": "tkb_v2_staging", "STAGING_GUEST_ENABLED": "true",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {"coupons": []}))
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("store_public_id=%s", sql)
+        self.assertEqual(params, ("stg-store-0001",))
+
+    def test_staging_guest_claim_lookup_is_filtered_by_store_public_id(self):
+        now = int(time.time())
+        token = _jwt({
+            "role": "consumer", "consumer_ref": "stg-guest-unit",
+            "staging_guest": True, "store_public_id": "stg-store-0001",
+            "iat": now, "exp": now + 900,
+        })
+        handler = _handler(
+            self.api.Handler, "/api/v1/coupons/coupon-outside-store/claims",
+            {"Authorization": "Bearer " + token, "X-Forwarded-Proto": "https",
+             "X-Real-IP": "182.209.186.56", "Idempotency-Key": "guest-claim-1"},
+        )
+        cursor = Mock(); cursor.fetchone.return_value = None
+        connection = Mock(); connection.cursor.return_value = cursor
+        env = {
+            "CONSUMER_JWT_SECRET": TEST_SECRET, "APP_ENV": "staging",
+            "DB_NAME": "tkb_v2_staging", "STAGING_GUEST_ENABLED": "true",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        self.assertEqual(handler.responses[0], (404, {"error": "coupon_not_found"}))
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("store_public_id=%s", sql)
+        self.assertEqual(params, ("coupon-outside-store", "stg-store-0001"))
+
     def test_authenticated_coupon_list_includes_public_id_for_claim_route(self):
         coupon_public_id = "323e4567-e89b-12d3-a456-426614174000"
         token = _jwt({"role": "consumer", "consumer_ref": "consumer-unit-1",

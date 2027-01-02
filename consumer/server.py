@@ -1,10 +1,72 @@
 #!/usr/bin/env python3
-import base64, hashlib, hmac, json, os, re, time, uuid
+import base64, hashlib, hmac, ipaddress, json, os, re, time, uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
 import mysql.connector
 
 PORT = int(os.getenv("APP_PORT", "5101"))
+STAGING_GUEST_PATH = "/api/v1/staging/consumer/guest-session"
+STAGING_GUEST_STORE_PUBLIC_ID = "stg-store-0001"
+STAGING_GUEST_BUSINESS_ACCOUNT_ID = "stg-biz-0001"
+STAGING_GUEST_TTL_SECONDS = 900
+STAGING_GUEST_ALLOWED_NETWORK = ipaddress.ip_network("182.209.186.56/32")
+
+
+def _staging_guest_request_allowed(handler):
+    if (os.getenv("APP_ENV") != "staging"
+            or os.getenv("DB_NAME") != "tkb_v2_staging"
+            or os.getenv("STAGING_GUEST_ENABLED", "").lower() != "true"):
+        return False
+    peer = getattr(handler, "client_address", ("", 0))[0]
+    forwarded_proto = handler.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
+    if peer not in {"127.0.0.1", "::1"} or forwarded_proto != "https":
+        return False
+    raw_ip = handler.headers.get("X-Real-IP", "").strip()
+    if not raw_ip or "," in raw_ip:
+        return False
+    try:
+        client_ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    return client_ip in STAGING_GUEST_ALLOWED_NETWORK
+
+
+def _staging_guest_store_ref(cursor):
+    cursor.execute(
+        "SELECT so.store_public_id, so.merchant_ref FROM store_ownerships so "
+        "JOIN business_accounts ba ON ba.business_account_id=so.business_account_id "
+        "WHERE so.store_public_id=%s AND so.business_account_id=%s "
+        "AND so.status='ACTIVE' AND ba.status='ACTIVE' LIMIT 1",
+        (STAGING_GUEST_STORE_PUBLIC_ID, STAGING_GUEST_BUSINESS_ACCOUNT_ID),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return None
+    merchant_ref = row["merchant_ref"]
+    cursor.execute("SELECT COUNT(*) AS store_count FROM store_ownerships WHERE merchant_ref=%s", (merchant_ref,))
+    count = cursor.fetchone()
+    if not count or int(count["store_count"]) != 1:
+        return None
+    return row["store_public_id"]
+
+
+def _issue_staging_guest_token(consumer_ref):
+    secret = os.environ.get("CONSUMER_JWT_SECRET") or os.environ.get("JWT_SECRET")
+    if not secret:
+        raise RuntimeError("consumer authentication unavailable")
+    now = int(time.time())
+    header = {"alg": "HS256", "typ": "JWT"}
+    claims = {
+        "role": "consumer", "consumer_ref": consumer_ref,
+        "staging_guest": True, "store_public_id": STAGING_GUEST_STORE_PUBLIC_ID,
+        "iat": now, "exp": now + STAGING_GUEST_TTL_SECONDS,
+    }
+    encode = lambda value: base64.urlsafe_b64encode(
+        json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).rstrip(b"=").decode("ascii")
+    signing_input = encode(header) + "." + encode(claims)
+    signature = hmac.new(secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
+    return signing_input + "." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
 
 COUPON_CATEGORY_SUBS = {
     "food": {"한식", "중식", "일식", "양식", "고기", "치킨", "피자", "분식", "주점", "반찬", "기타"},
@@ -41,6 +103,18 @@ def actor(self):
         raise ValueError("unauthorized")
     ref = str(claims.get("consumer_ref", ""))
     if not ref: raise ValueError("unauthorized")
+    if claims.get("staging_guest") is True:
+        try:
+            issued = int(claims.get("iat", 0))
+        except (TypeError, ValueError):
+            raise ValueError("unauthorized") from None
+        expires = int(claims.get("exp", 0))
+        if (claims.get("store_public_id") != STAGING_GUEST_STORE_PUBLIC_ID
+                or expires - issued > STAGING_GUEST_TTL_SECONDS
+                or issued <= 0 or issued > int(time.time()) + 60
+                or not _staging_guest_request_allowed(self)):
+            raise ValueError("unauthorized")
+        self._staging_guest_store_public_id = STAGING_GUEST_STORE_PUBLIC_ID
     return ref
 
 def public_coupon_dto(row):
@@ -207,7 +281,15 @@ class Handler(BaseHTTPRequestHandler):
         conn = db()
         try:
             cur = conn.cursor(dictionary=True)
-            cur.execute("SELECT id, coupon_public_id, title, status, created_at FROM coupons WHERE status='published' ORDER BY created_at DESC")
+            guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
+            if guest_store_id:
+                cur.execute(
+                    "SELECT id, coupon_public_id, title, status, created_at FROM coupons "
+                    "WHERE status='published' AND store_public_id=%s ORDER BY created_at DESC",
+                    (guest_store_id,),
+                )
+            else:
+                cur.execute("SELECT id, coupon_public_id, title, status, created_at FROM coupons WHERE status='published' ORDER BY created_at DESC")
             rows = cur.fetchall(); cur.close(); conn.commit()
             coupons = [{
                 "id": row["id"], "publicId": str(row["coupon_public_id"]),
@@ -220,7 +302,40 @@ class Handler(BaseHTTPRequestHandler):
         finally: conn.close()
 
     def do_POST(self):
-        if urlparse(self.path).path == "/api/v1/auth/login":
+        path = urlparse(self.path).path
+        if path == STAGING_GUEST_PATH:
+            if not _staging_guest_request_allowed(self):
+                return self.send_json(403, {"error": "guest_unavailable"})
+            if self.headers.get("Content-Length", "0") not in {"", "0"}:
+                return self.send_json(400, {"error": "invalid_request"})
+            conn = None
+            try:
+                secret = os.environ.get("CONSUMER_JWT_SECRET") or os.environ.get("JWT_SECRET")
+                if not secret:
+                    return self.send_json(503, {"error": "auth_unavailable"})
+                conn = db()
+                cur = conn.cursor(dictionary=True)
+                store_public_id = _staging_guest_store_ref(cur)
+                cur.close()
+                if not store_public_id:
+                    conn.rollback()
+                    return self.send_json(503, {"error": "guest_unavailable"})
+                consumer_ref = "stg-guest-" + str(uuid.uuid4())
+                token = _issue_staging_guest_token(consumer_ref)
+                conn.commit()
+                return self.send_json(200, {
+                    "access_token": token, "token_type": "Bearer",
+                    "expires_in": STAGING_GUEST_TTL_SECONDS,
+                    "store_public_id": store_public_id,
+                })
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.send_json(503, {"error": "guest_unavailable"})
+            finally:
+                if conn:
+                    conn.close()
+        if path == "/api/v1/auth/login":
             peer = getattr(self, "client_address", ("", 0))[0]
             forwarded_proto = self.headers.get("X-Forwarded-Proto", "").split(",", 1)[0].strip().lower()
             if peer not in {"127.0.0.1", "::1"} or forwarded_proto != "https":
@@ -244,11 +359,19 @@ class Handler(BaseHTTPRequestHandler):
                 idempotency_key = self.headers.get("Idempotency-Key", "")
                 if not isinstance(idempotency_key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", idempotency_key):
                     conn.rollback(); return self.send_json(400, {"error": "idempotency_key_required"})
-                cur.execute(
-                    "SELECT id, coupon_public_id FROM coupons "
-                    "WHERE coupon_public_id=%s AND status='published' FOR UPDATE",
-                    (coupon_public_id,),
-                )
+                guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
+                if guest_store_id:
+                    cur.execute(
+                        "SELECT id, coupon_public_id FROM coupons "
+                        "WHERE coupon_public_id=%s AND status='published' AND store_public_id=%s FOR UPDATE",
+                        (coupon_public_id, guest_store_id),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT id, coupon_public_id FROM coupons "
+                        "WHERE coupon_public_id=%s AND status='published' FOR UPDATE",
+                        (coupon_public_id,),
+                    )
                 coupon = cur.fetchone()
                 if not coupon:
                     conn.rollback(); return self.send_json(404, {"error": "coupon_not_found"})
@@ -326,7 +449,21 @@ class Handler(BaseHTTPRequestHandler):
                 })
             if cancel:
                 claim_identifier = cancel.group(1)
-                if re.fullmatch(r"\d+", claim_identifier):
+                guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
+                id_column, id_value = (
+                    ("cc.id", claim_identifier)
+                    if re.fullmatch(r"\d+", claim_identifier)
+                    else ("cc.claim_public_id", claim_identifier.lower())
+                )
+                if guest_store_id:
+                    cur.execute(
+                        "SELECT cc.id, cc.coupon_id FROM coupon_claims cc "
+                        "JOIN coupons c ON c.id=cc.coupon_id "
+                        f"WHERE {id_column}=%s AND cc.consumer_ref=%s AND cc.status='claimed' "
+                        "AND c.store_public_id=%s FOR UPDATE",
+                        (id_value, consumer_ref, guest_store_id),
+                    )
+                elif re.fullmatch(r"\d+", claim_identifier):
                     cur.execute(
                         "SELECT id, coupon_id FROM coupon_claims WHERE id=%s AND consumer_ref=%s "
                         "AND status='claimed' FOR UPDATE",
