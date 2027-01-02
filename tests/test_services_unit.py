@@ -1262,6 +1262,7 @@ class MerchantApiTests(unittest.TestCase):
             **before, "road_address": "서울특별시 강남구 봉은사로 10", "detail_address": "3층",
             "postal_code": "06132", "province": "서울특별시", "district": "강남구",
             "administrative_district": "삼성동", "administrative_code": "1168058000",
+            "region_code": "1168058000", "category_code": "FOOD", "subcategory_code": "FOOD_KOREAN",
             "latitude": None, "longitude": None, "location_confirmed": 0, "extra_address": None,
             "business_type": "식당·맛집", "business_kind": "한식", "representative": "홍길동",
             "business_number": "123-45-67890", "referrer_number": "", "owner_phone": "010-1234-5678",
@@ -1270,11 +1271,14 @@ class MerchantApiTests(unittest.TestCase):
         body = json.dumps({
             "roadAddress": after["road_address"], "detailAddress": "3층",
             "administrativeDistrict": "삼성동", "administrativeCode": "1168058000",
+            "regionCode": "1168058000", "categoryCode": "FOOD", "subcategoryCode": "FOOD_KOREAN",
             "businessType": "식당·맛집", "businessKind": "한식", "industry": "한식",
             "representative": "홍길동", "bizNumber": "123-45-67890", "ownerPhone": "010-1234-5678",
             "photoCount": 2, "operating": True, "couponPublishOn": False, "couponExposureOn": True,
         }).encode()
-        cursor = Mock(); cursor.fetchone.side_effect = [before, after]
+        cursor = Mock(); cursor.fetchone.side_effect = [
+            before, {"region_code": "1168058000"}, {"category_code": "FOOD"}, after,
+        ]
         connection = self._conn(cursor)
         handler = _handler(self.api.Handler, "/api/v1/business/stores/store-path/profile",
                            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body)
@@ -1285,10 +1289,17 @@ class MerchantApiTests(unittest.TestCase):
         self.assertEqual(dto["roadAddress"], after["road_address"])
         self.assertEqual(dto["administrativeDistrict"], "삼성동")
         self.assertEqual(dto["businessKind"], "한식")
+        self.assertEqual(dto["regionCode"], "1168058000")
+        self.assertEqual(dto["categoryCode"], "FOOD")
+        self.assertEqual(dto["subcategoryCode"], "FOOD_KOREAN")
         self.assertFalse(dto["couponPublishOn"])
-        update_sql, update_params = cursor.execute.call_args_list[1].args
+        update_sql, update_params = cursor.execute.call_args_list[3].args
         self.assertIn("road_address = %s", update_sql)
         self.assertIn("administrative_code = %s", update_sql)
+        self.assertIn("region_code = %s", update_sql)
+        self.assertIn("region_code_system = %s", update_sql)
+        self.assertIn("category_code = %s", update_sql)
+        self.assertIn("subcategory_code = %s", update_sql)
         self.assertIn("business_kind = %s", update_sql)
         self.assertEqual(update_params[-2:], ("store-path", "business-unit-1"))
         connection.commit.assert_called_once()

@@ -642,6 +642,47 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(400, "INVALID_REQUEST", "행정동 코드를 확인해 주세요.")
             updates.append(column + " = %s")
             values.append(value.strip() if isinstance(value, str) else None)
+        if "regionCode" in body:
+            region_code = body["regionCode"]
+            if not isinstance(region_code, str) or not re.fullmatch(r"[0-9]{10}", region_code):
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "활성 MOIS 행정동 코드를 확인해 주세요.")
+            cursor.execute(
+                "SELECT region_code FROM region_master WHERE region_code=%s "
+                "AND code_system='MOIS_ADMIN_DONG' AND is_active=1 AND level=3 LIMIT 1",
+                (region_code,),
+            )
+            if not cursor.fetchone():
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "활성 MOIS 행정동 코드를 확인해 주세요.")
+            updates.extend(("region_code = %s", "region_code_system = %s"))
+            values.extend((region_code, "MOIS_ADMIN_DONG"))
+        has_category_code = "categoryCode" in body
+        has_subcategory_code = "subcategoryCode" in body
+        if has_category_code != has_subcategory_code:
+            conn.rollback()
+            return self.error(400, "INVALID_REQUEST", "대분류와 소분류를 함께 지정해 주세요.")
+        if has_category_code:
+            category_code = body["categoryCode"]
+            subcategory_code = body["subcategoryCode"]
+            if (not isinstance(category_code, str) or not category_code.strip() or len(category_code.strip()) > 64
+                    or not isinstance(subcategory_code, str) or not subcategory_code.strip()
+                    or len(subcategory_code.strip()) > 64):
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "활성 대분류와 소분류를 확인해 주세요.")
+            category_code = category_code.strip()
+            subcategory_code = subcategory_code.strip()
+            cursor.execute(
+                "SELECT cm.category_code FROM category_master cm JOIN subcategory_master sm "
+                "ON sm.category_code=cm.category_code WHERE cm.category_code=%s AND sm.subcategory_code=%s "
+                "AND cm.is_active=1 AND sm.is_active=1 LIMIT 1",
+                (category_code, subcategory_code),
+            )
+            if not cursor.fetchone():
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "활성 대분류와 소분류 조합을 확인해 주세요.")
+            updates.extend(("category_code = %s", "subcategory_code = %s"))
+            values.extend((category_code, subcategory_code))
         for key, low, high in (("latitude", -90, 90), ("longitude", -180, 180)):
             if key not in body:
                 continue
