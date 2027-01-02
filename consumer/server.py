@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 import base64, hashlib, hmac, ipaddress, json, os, re, time, uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
+import urllib.request
 import mysql.connector
 
 PORT = int(os.getenv("APP_PORT", "5101"))
@@ -68,16 +69,6 @@ def _issue_staging_guest_token(consumer_ref):
     signature = hmac.new(secret.encode("utf-8"), signing_input.encode("ascii"), hashlib.sha256).digest()
     return signing_input + "." + base64.urlsafe_b64encode(signature).rstrip(b"=").decode("ascii")
 
-COUPON_CATEGORY_SUBS = {
-    "food": {"한식", "중식", "일식", "양식", "고기", "치킨", "피자", "분식", "주점", "반찬", "기타"},
-    "cafe": {"카페", "베이커리", "디저트", "떡집", "아이스크림·빙수", "음료", "기타"},
-    "golf": {"스크린골프", "골프연습장", "골프레슨", "골프장 부킹", "기타"},
-    "exercise": {"헬스/PT", "필라테스", "요가", "테니스", "수영", "크로스핏·복싱", "개인 레슨", "기타"},
-    "beauty": {"미용실", "네일", "피부관리실", "마사지", "속눈썹", "왁싱", "바버샵", "기타"},
-    "life": {"세탁소", "빨래방", "옷수선", "청소", "반려동물", "안경", "학원", "세차", "카센터·정비", "인테리어·열쇠", "기타"},
-    "hospital": {"피부과", "성형외과", "치과", "안과", "정형외과", "내과", "한의원", "동네 약국", "이비인후과", "산부인과", "소아과", "동물병원", "기타"},
-}
-
 def db():
     return mysql.connector.connect(
         host=os.environ["DB_HOST"], port=int(os.getenv("DB_PORT", "3306")),
@@ -134,8 +125,8 @@ def public_coupon_dto(row):
     if isinstance(rules, dict):
         candidate_category = rules.get("categoryId")
         candidate_sub = rules.get("subCategory")
-        if candidate_category in COUPON_CATEGORY_SUBS and candidate_sub in COUPON_CATEGORY_SUBS[candidate_category]:
-            category_id, sub_category = candidate_category, candidate_sub
+        category_id = candidate_category if isinstance(candidate_category, str) else None
+        sub_category = candidate_sub if isinstance(candidate_sub, str) else None
     return {
         "id": str(row["coupon_public_id"]), "title": row["title"],
         "status": row["status"], "image_url": None, "video_url": None,
@@ -145,7 +136,165 @@ def public_coupon_dto(row):
         "store_name": row.get("store_name"), "rules": rules,
         "region_codes": region_codes,
         "address": row.get("address"), "category_id": category_id, "sub_category": sub_category,
+        "categoryCode": row.get("category_code"),
+        "subcategoryCode": row.get("subcategory_code"),
+        "targetRegionCodes": region_codes,
     }
+
+
+def _region_catalogue_dto(row):
+    sido = row.get("sido_name") or ""
+    sigungu = row.get("sigungu_name") or ""
+    dong = row.get("dong_name") or ""
+    return {
+        "regionCode": row["region_code"],
+        "parentRegionCode": row.get("parent_region_code"),
+        "codeSystem": "TKB_REGION10",
+        "level": 3 if dong.strip() else (2 if sigungu.strip() else 1),
+        "sidoName": sido,
+        "sigunguName": sigungu,
+        "dongName": dong,
+        "isActive": bool(row["is_active"]),
+    }
+
+
+def _active_categories(cursor):
+    cursor.execute(
+        "SELECT category_code, category_name FROM category_master "
+        "WHERE is_active=1 ORDER BY sort_order, category_code"
+    )
+    categories = cursor.fetchall()
+    cursor.execute(
+        "SELECT sm.category_code, sm.subcategory_code, sm.subcategory_name "
+        "FROM subcategory_master sm JOIN category_master cm "
+        "ON cm.category_code=sm.category_code "
+        "WHERE sm.is_active=1 AND cm.is_active=1 "
+        "ORDER BY sm.category_code, sm.sort_order, sm.subcategory_code"
+    )
+    subcategories = cursor.fetchall()
+    grouped = {row["category_code"]: [] for row in categories}
+    for row in subcategories:
+        if row["category_code"] in grouped:
+            grouped[row["category_code"]].append({
+                "subcategoryCode": row["subcategory_code"],
+                "subcategoryName": row["subcategory_name"],
+            })
+    return {"categories": [{
+        "categoryCode": row["category_code"],
+        "categoryName": row["category_name"],
+        "subcategories": grouped[row["category_code"]],
+    } for row in categories]}
+
+
+def _search_addresses(handler, raw_query):
+    params = parse_qs(raw_query, keep_blank_values=True)
+    allowed = {"keyword", "page", "pageSize"}
+    if (set(params) - allowed or "keyword" not in params
+            or any(len(params.get(key, [])) != 1 for key in params)):
+        return handler.send_json(400, {"error": "invalid_request"})
+    keyword = params["keyword"][0].strip()
+    if not keyword or len(keyword) > 120:
+        return handler.send_json(400, {"error": "invalid_request"})
+    page, page_size = 1, 20
+    for key, default, upper in (("page", 1, None), ("pageSize", 20, 100)):
+        raw = params.get(key, [str(default)])[0]
+        if not re.fullmatch(r"[0-9]+", raw):
+            return handler.send_json(400, {"error": "invalid_request"})
+        value = int(raw)
+        if value < 1 or (upper is not None and value > upper):
+            return handler.send_json(400, {"error": "invalid_request"})
+        if key == "page":
+            page = value
+        else:
+            page_size = value
+
+    api_key = os.environ.get("JUSO_API_KEY")
+    if not api_key:
+        return handler.send_json(503, {"error": "service_unavailable"})
+    request_url = "https://business.juso.go.kr/addrlink/addrLinkApi.do?" + urlencode({
+        "confmKey": api_key, "currentPage": page, "countPerPage": page_size,
+        "keyword": keyword, "resultType": "json",
+    })
+    try:
+        request = urllib.request.Request(request_url, headers={"Accept": "application/json"}, method="GET")
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        provider_results = payload["results"]
+        common = provider_results["common"]
+        if str(common.get("errorCode")) != "0":
+            raise ValueError("provider error")
+        provider_items = provider_results.get("juso")
+        if not isinstance(provider_items, list):
+            raise ValueError("invalid provider response")
+        total_count = int(common["totalCount"] or 0)
+        if total_count < 0 or any(not isinstance(item, dict) for item in provider_items):
+            raise ValueError("invalid provider result")
+        adm_codes = sorted({
+            item["admCd"] for item in provider_items
+            if isinstance(item.get("admCd"), str) and item["admCd"]
+        })
+        mapped_regions = {}
+        if adm_codes:
+            conn = db()
+            try:
+                cursor = conn.cursor(dictionary=True)
+                placeholders = ",".join(["%s"] * len(adm_codes))
+                cursor.execute(
+                    "SELECT mapping.source_code, mapping.region_code FROM region_code_mappings AS mapping "
+                    "JOIN region_master AS destination ON destination.region_code=mapping.region_code "
+                    "AND destination.is_active=1 AND CHAR_LENGTH(destination.region_code)=10 "
+                    "AND BINARY destination.region_code REGEXP BINARY '^[0-9]{10}$' "
+                    "WHERE mapping.source_system=%s AND mapping.source_code IN (" + placeholders + ") "
+                    "AND mapping.is_verified=1 AND mapping.valid_from<=CURRENT_TIMESTAMP(6) "
+                    "AND (mapping.valid_to IS NULL OR mapping.valid_to>CURRENT_TIMESTAMP(6)) "
+                    "ORDER BY mapping.source_code, mapping.valid_from DESC",
+                    ("JUSO_ADM_CD", *adm_codes),
+                )
+                candidates = {}
+                for mapping in cursor.fetchall():
+                    candidates.setdefault(mapping["source_code"], set()).add(mapping["region_code"])
+                mapped_regions = {
+                    code: next(iter(regions)) for code, regions in candidates.items() if len(regions) == 1
+                }
+                cursor.close()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+        def provider_text(item, key, allow_empty=False):
+            value = item.get(key)
+            if not isinstance(value, str) or (not allow_empty and not value):
+                raise ValueError("missing provider field")
+            return value
+
+        items = []
+        for item in provider_items:
+            adm_code = provider_text(item, "admCd")
+            region_code = mapped_regions.get(adm_code)
+            items.append({
+                "roadAddress": provider_text(item, "roadAddr"),
+                "roadAddressBase": provider_text(item, "roadAddrPart1"),
+                "roadAddressExtra": item.get("roadAddrPart2") or None,
+                "jibunAddress": provider_text(item, "jibunAddr"),
+                "postalCode": provider_text(item, "zipNo"),
+                "sidoName": provider_text(item, "siNm"),
+                "sigunguName": provider_text(item, "sggNm", allow_empty=True),
+                "emdName": provider_text(item, "emdNm", allow_empty=True),
+                "providerAdmCd": adm_code,
+                "regionCode": region_code,
+                "regionMappingStatus": "MAPPED" if region_code is not None else "UNMAPPED",
+                "roadCode": item.get("rnMgtSn") or None,
+                "buildingManagementNumber": item.get("bdMgtSn") or None,
+            })
+        return handler.send_json(200, {
+            "items": items, "page": page, "pageSize": page_size, "totalCount": total_count,
+        })
+    except Exception:
+        return handler.send_json(503, {"error": "service_unavailable"})
+
 
 class Handler(BaseHTTPRequestHandler):
     def send_json(self, code, data):
@@ -210,7 +359,64 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health": return self.send_json(200, {"ok": True})
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
+        if path == "/api/v1/addresses/search":
+            return _search_addresses(self, parsed_url.query)
+        if path == "/api/v1/regions":
+            params = parse_qs(parsed_url.query, keep_blank_values=True)
+            if any(len(params.get(key, [])) != 1 for key in ("parentCode", "level") if key in params):
+                return self.send_json(400, {"error": "invalid_request"})
+            level = None
+            if "level" in params:
+                raw_level = params["level"][0]
+                if not re.fullmatch(r"[1-3]", raw_level):
+                    return self.send_json(400, {"error": "invalid_request"})
+                level = int(raw_level)
+            parent_code = params.get("parentCode", [None])[0]
+            conn = None
+            try:
+                conn = db()
+                cur = conn.cursor(dictionary=True)
+                cur.execute(
+                    "SELECT region_code, parent_region_code, sido_name, sigungu_name, dong_name, is_active "
+                    "FROM region_master WHERE is_active=1 AND CHAR_LENGTH(region_code)=10 "
+                    "AND BINARY region_code REGEXP BINARY '^[0-9]{10}$' "
+                    "ORDER BY region_code"
+                )
+                regions = [_region_catalogue_dto(row) for row in cur.fetchall()
+                           if isinstance(row.get("region_code"), str)
+                           and re.fullmatch(r"[0-9]{10}", row["region_code"])]
+                if parent_code is not None:
+                    regions = [row for row in regions if row["parentRegionCode"] == parent_code]
+                if level is not None:
+                    regions = [row for row in regions if row["level"] == level]
+                cur.close()
+                conn.commit()
+                return self.send_json(200, {"regions": regions})
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.send_json(503, {"error": "service_unavailable"})
+            finally:
+                if conn:
+                    conn.close()
+        if path == "/api/v1/categories":
+            conn = None
+            try:
+                conn = db()
+                cur = conn.cursor(dictionary=True)
+                payload = _active_categories(cur)
+                cur.close()
+                conn.commit()
+                return self.send_json(200, payload)
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.send_json(503, {"error": "service_unavailable"})
+            finally:
+                if conn:
+                    conn.close()
         detail = re.fullmatch(r"/api/public/coupons/([^/]+)", path)
         if path == "/api/public/coupons" or detail:
             conn = db()
@@ -219,6 +425,7 @@ class Handler(BaseHTTPRequestHandler):
                 projection = (
                     "SELECT c.coupon_public_id, c.title, c.status, c.discount_type, c.discount_value, "
                     "c.expires_at, c.issued_count, c.claimed_count, c.rules_json, c.target_region_codes, "
+                    "c.category_code, c.subcategory_code, "
                     "so.store_name AS store_name, "
                     "NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(so.road_address), ''), "
                     "NULLIF(TRIM(so.detail_address), ''))), '') AS address "

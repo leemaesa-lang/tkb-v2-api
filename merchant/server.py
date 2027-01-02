@@ -12,13 +12,14 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import urlparse
+import urllib.request
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import mysql.connector
 
 ENV_PATH = os.environ.get("MERCHANT_ENV_PATH", "/opt/tkb-v2/merchant/.env")
 ALLOWED_KEYS = {"DB_HOST", "DB_PORT", "DB_USER", "DB_PASS", "DB_NAME", "APP_PORT"}
-OPTIONAL_KEYS = {"APP_ENV", "STAGING_GUEST_ENABLED"}
+OPTIONAL_KEYS = {"APP_ENV", "STAGING_GUEST_ENABLED", "JUSO_API_KEY"}
 ACCESS_TOKEN_SECONDS = 3600
 REFRESH_TOKEN_SECONDS = 30 * 24 * 60 * 60
 PUBLISH_UNIT_PRICE_WON = 1000
@@ -279,6 +280,50 @@ def _clean_datetime(value):
 
 def _date_value(value):
     return value.isoformat(timespec="seconds") if isinstance(value, datetime) else value
+
+
+def _region_catalogue_dto(row):
+    sido = row.get("sido_name") or ""
+    sigungu = row.get("sigungu_name") or ""
+    dong = row.get("dong_name") or ""
+    return {
+        "regionCode": row["region_code"],
+        "parentRegionCode": row.get("parent_region_code"),
+        "codeSystem": "TKB_REGION10",
+        "level": 3 if dong.strip() else (2 if sigungu.strip() else 1),
+        "sidoName": sido,
+        "sigunguName": sigungu,
+        "dongName": dong,
+        "isActive": bool(row["is_active"]),
+    }
+
+
+def _active_categories(cursor):
+    cursor.execute(
+        "SELECT category_code, category_name FROM category_master "
+        "WHERE is_active=1 ORDER BY sort_order, category_code"
+    )
+    categories = cursor.fetchall()
+    cursor.execute(
+        "SELECT sm.category_code, sm.subcategory_code, sm.subcategory_name "
+        "FROM subcategory_master sm JOIN category_master cm "
+        "ON cm.category_code=sm.category_code "
+        "WHERE sm.is_active=1 AND cm.is_active=1 "
+        "ORDER BY sm.category_code, sm.sort_order, sm.subcategory_code"
+    )
+    subcategories = cursor.fetchall()
+    grouped = {row["category_code"]: [] for row in categories}
+    for row in subcategories:
+        if row["category_code"] in grouped:
+            grouped[row["category_code"]].append({
+                "subcategoryCode": row["subcategory_code"],
+                "subcategoryName": row["subcategory_name"],
+            })
+    return {"categories": [{
+        "categoryCode": row["category_code"],
+        "categoryName": row["category_name"],
+        "subcategories": grouped[row["category_code"]],
+    } for row in categories]}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -625,12 +670,210 @@ class Handler(BaseHTTPRequestHandler):
             "claimedCount": row["claimed_count"],
             "rulesJson": rules_json,
             "targetRegionCodes": target_region_codes,
+            "categoryCode": row.get("category_code"),
+            "subcategoryCode": row.get("subcategory_code"),
         }
 
+    def _address_search(self, raw_query):
+        params = parse_qs(raw_query, keep_blank_values=True)
+        if (set(params) - {"keyword", "page", "pageSize"}
+                or any(len(params.get(key, [])) != 1 for key in ("keyword", "page", "pageSize") if key in params)
+                or "keyword" not in params):
+            return self.error(400, "INVALID_REQUEST", "주소 검색 조건을 확인해 주세요.")
+        keyword = params["keyword"][0].strip()
+        if not keyword or len(keyword) > 120:
+            return self.error(400, "INVALID_REQUEST", "주소 검색 조건을 확인해 주세요.")
+        page, page_size = 1, 20
+        for key, default, low, high in (
+            ("page", 1, 1, None), ("pageSize", 20, 1, 100),
+        ):
+            if key not in params:
+                value = default
+            else:
+                raw = params[key][0]
+                if not re.fullmatch(r"[0-9]+", raw):
+                    return self.error(400, "INVALID_REQUEST", "주소 검색 조건을 확인해 주세요.")
+                try:
+                    value = int(raw)
+                except ValueError:
+                    return self.error(400, "INVALID_REQUEST", "주소 검색 조건을 확인해 주세요.")
+            if value < low or (high is not None and value > high):
+                return self.error(400, "INVALID_REQUEST", "주소 검색 조건을 확인해 주세요.")
+            if key == "page":
+                page = value
+            else:
+                page_size = value
+
+        api_key = CFG.get("JUSO_API_KEY") or os.environ.get("JUSO_API_KEY")
+        if not api_key:
+            return self.error(503, "SERVICE_UNAVAILABLE", "주소 검색 서비스를 사용할 수 없습니다.")
+        request_url = "https://business.juso.go.kr/addrlink/addrLinkApi.do?" + urlencode({
+            "confmKey": api_key,
+            "currentPage": page,
+            "countPerPage": page_size,
+            "keyword": keyword,
+            "resultType": "json",
+        })
+        try:
+            request = urllib.request.Request(request_url, headers={"Accept": "application/json"}, method="GET")
+            with urllib.request.urlopen(request, timeout=5) as response:
+                provider_payload = json.loads(response.read().decode("utf-8"))
+            provider_results = provider_payload["results"]
+            common = provider_results["common"]
+            if str(common.get("errorCode")) != "0":
+                raise ValueError("provider error")
+            provider_items = provider_results.get("juso")
+            if not isinstance(provider_items, list):
+                raise ValueError("invalid provider response")
+            total_count = int(common["totalCount"] or 0)
+            if total_count < 0:
+                raise ValueError("invalid provider count")
+
+            def provider_text(item, key, allow_empty=False):
+                value = item.get(key)
+                if not isinstance(value, str) or (not allow_empty and not value):
+                    raise ValueError("missing provider field")
+                return value
+
+            def provider_optional_text(item, key):
+                value = item.get(key)
+                if value is None or value == "":
+                    return None
+                if not isinstance(value, str):
+                    raise ValueError("invalid optional provider field")
+                return value
+
+            for item in provider_items:
+                if not isinstance(item, dict):
+                    raise ValueError("invalid provider address")
+                for key in ("roadAddr", "roadAddrPart1", "jibunAddr", "zipNo", "siNm", "admCd"):
+                    provider_text(item, key)
+                provider_text(item, "sggNm", allow_empty=True)
+                provider_text(item, "emdNm", allow_empty=True)
+                provider_optional_text(item, "roadAddrPart2")
+                provider_optional_text(item, "rnMgtSn")
+                provider_optional_text(item, "bdMgtSn")
+
+            adm_codes = sorted({
+                item.get("admCd") for item in provider_items
+                if isinstance(item, dict) and isinstance(item.get("admCd"), str) and item.get("admCd")
+            })
+            mapped_regions = {}
+            if adm_codes:
+                conn = db()
+                try:
+                    cursor = conn.cursor(dictionary=True)
+                    placeholders = ",".join(["%s"] * len(adm_codes))
+                    cursor.execute(
+                        "SELECT mapping.source_code, mapping.region_code FROM region_code_mappings AS mapping "
+                        "JOIN region_master AS destination ON destination.region_code=mapping.region_code "
+                        "AND destination.is_active=1 AND CHAR_LENGTH(destination.region_code)=10 "
+                        "AND BINARY destination.region_code REGEXP BINARY '^[0-9]{10}$' "
+                        "WHERE mapping.source_system=%s AND mapping.source_code IN (" + placeholders + ") "
+                        "AND mapping.is_verified=1 AND mapping.valid_from<=CURRENT_TIMESTAMP(6) "
+                        "AND (mapping.valid_to IS NULL OR mapping.valid_to>CURRENT_TIMESTAMP(6)) "
+                        "ORDER BY mapping.source_code, mapping.valid_from DESC",
+                        ("JUSO_ADM_CD", *adm_codes),
+                    )
+                    candidates = {}
+                    for mapping in cursor.fetchall():
+                        candidates.setdefault(mapping["source_code"], set()).add(mapping["region_code"])
+                    mapped_regions = {
+                        code: next(iter(regions)) for code, regions in candidates.items() if len(regions) == 1
+                    }
+                    cursor.close()
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+
+            items = []
+            for item in provider_items:
+                adm_code = provider_text(item, "admCd")
+                region_code = mapped_regions.get(adm_code)
+                items.append({
+                    "roadAddress": provider_text(item, "roadAddr"),
+                    "roadAddressBase": provider_text(item, "roadAddrPart1"),
+                    "roadAddressExtra": provider_optional_text(item, "roadAddrPart2"),
+                    "jibunAddress": provider_text(item, "jibunAddr"),
+                    "postalCode": provider_text(item, "zipNo"),
+                    "sidoName": provider_text(item, "siNm"),
+                    "sigunguName": provider_text(item, "sggNm", allow_empty=True),
+                    "emdName": provider_text(item, "emdNm", allow_empty=True),
+                    "providerAdmCd": adm_code,
+                    "regionCode": region_code,
+                    "regionMappingStatus": "MAPPED" if region_code is not None else "UNMAPPED",
+                    "roadCode": provider_optional_text(item, "rnMgtSn"),
+                    "buildingManagementNumber": provider_optional_text(item, "bdMgtSn"),
+                })
+            return self.send_json(200, {
+                "items": items, "page": page, "pageSize": page_size, "totalCount": total_count,
+            })
+        except Exception:
+            return self.error(503, "SERVICE_UNAVAILABLE", "주소 검색 서비스를 사용할 수 없습니다.")
+
     def do_GET(self):
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
         if path == "/health":
             return self.send_json(200, {"ok": True})
+        if path == "/api/v1/addresses/search":
+            return self._address_search(parsed_url.query)
+        if path == "/api/v1/regions":
+            params = parse_qs(parsed_url.query, keep_blank_values=True)
+            if any(len(params.get(key, [])) != 1 for key in ("parentCode", "level") if key in params):
+                return self.error(400, "INVALID_REQUEST", "지역 조회 조건을 확인해 주세요.")
+            level = None
+            if "level" in params:
+                if not re.fullmatch(r"[1-3]", params["level"][0]):
+                    return self.error(400, "INVALID_REQUEST", "지역 조회 조건을 확인해 주세요.")
+                level = int(params["level"][0])
+            parent_code = params.get("parentCode", [None])[0]
+            conn = None
+            try:
+                conn = db()
+                cursor = conn.cursor(dictionary=True)
+                cursor.execute(
+                    "SELECT region_code, parent_region_code, sido_name, sigungu_name, dong_name, is_active "
+                    "FROM region_master WHERE is_active=1 AND CHAR_LENGTH(region_code)=10 "
+                    "AND BINARY region_code REGEXP BINARY '^[0-9]{10}$' "
+                    "ORDER BY region_code"
+                )
+                regions = [_region_catalogue_dto(row) for row in cursor.fetchall()
+                           if isinstance(row.get("region_code"), str)
+                           and re.fullmatch(r"[0-9]{10}", row["region_code"])]
+                if parent_code is not None:
+                    regions = [row for row in regions if row["parentRegionCode"] == parent_code]
+                if level is not None:
+                    regions = [row for row in regions if row["level"] == level]
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, {"regions": regions})
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.error(503, "SERVICE_UNAVAILABLE", "지역 정보를 불러올 수 없습니다.")
+            finally:
+                if conn:
+                    conn.close()
+        if path == "/api/v1/categories":
+            conn = None
+            try:
+                conn = db()
+                cursor = conn.cursor(dictionary=True)
+                payload = _active_categories(cursor)
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, payload)
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.error(503, "SERVICE_UNAVAILABLE", "카테고리 정보를 불러올 수 없습니다.")
+            finally:
+                if conn:
+                    conn.close()
         wallet_lots_match = re.fullmatch(
             r"/api/v1/dashboard/stores/([^/]+)/wallet/lots", path
         )
@@ -826,7 +1069,8 @@ class Handler(BaseHTTPRequestHandler):
             elif resource == "coupons":
                 cursor.execute(
                     "SELECT coupon_public_id, title, status, discount_type, discount_value, expires_at, "
-                    "issued_count, claimed_count, rules_json, target_region_codes FROM coupons WHERE store_public_id = %s ORDER BY created_at DESC",
+                    "issued_count, claimed_count, rules_json, target_region_codes, category_code, subcategory_code "
+                    "FROM coupons WHERE store_public_id = %s ORDER BY created_at DESC",
                     (store_public_id,),
                 )
                 result = {"coupons": [self._coupon_dto(row, store_public_id)
@@ -1329,6 +1573,29 @@ class Handler(BaseHTTPRequestHandler):
             "status": "redeemed", "redeemedAt": _date_value(redeemed_at),
         })
 
+    def _target_region_codes_are_active(self, cursor, target_region_codes):
+        if target_region_codes is None:
+            return True
+        if (not isinstance(target_region_codes, list) or len(target_region_codes) > 4000
+                or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{10}", code)
+                       for code in target_region_codes)
+                or len(set(target_region_codes)) != len(target_region_codes)):
+            return False
+        if not target_region_codes:
+            return True
+        placeholders = ",".join(["%s"] * len(target_region_codes))
+        cursor.execute(
+            "SELECT region_code FROM region_master WHERE is_active=1 AND CHAR_LENGTH(region_code)=10 "
+            "AND BINARY region_code REGEXP BINARY '^[0-9]{10}$' "
+            "AND region_code IN (" + placeholders + ")",
+            tuple(target_region_codes),
+        )
+        active_codes = {
+            row["region_code"] if isinstance(row, dict) else row[0]
+            for row in cursor.fetchall()
+        }
+        return active_codes == set(target_region_codes)
+
     def _create_coupon(self, conn, cursor, store, store_public_id, body):
         title = body.get("title")
         discount_type = body.get("discountType")
@@ -1337,6 +1604,8 @@ class Handler(BaseHTTPRequestHandler):
         issued_count = body.get("issuedCount")
         rules = body.get("rulesJson")
         target_region_codes = body.get("targetRegionCodes")
+        category_code = body.get("categoryCode")
+        subcategory_code = body.get("subcategoryCode")
         if (not isinstance(title, str) or not title.strip() or len(title.strip()) > 120
                 or not isinstance(discount_type, str) or not discount_type or len(discount_type) > 32
                 or isinstance(discount_value, bool) or not isinstance(discount_value, int) or discount_value <= 0
@@ -1351,6 +1620,26 @@ class Handler(BaseHTTPRequestHandler):
                 ))):
             conn.rollback()
             return self.error(400, "INVALID_REQUEST", "쿠폰 정보를 확인해 주세요.")
+        if not self._target_region_codes_are_active(cursor, target_region_codes):
+            conn.rollback()
+            return self.error(400, "INVALID_REQUEST", "쿠폰 지역을 확인해 주세요.")
+        category_pair_present = category_code is not None or subcategory_code is not None
+        if category_pair_present:
+            if (not isinstance(category_code, str) or not category_code or len(category_code) > 64
+                    or not isinstance(subcategory_code, str) or not subcategory_code
+                    or len(subcategory_code) > 64):
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "쿠폰 카테고리를 확인해 주세요.")
+            cursor.execute(
+                "SELECT cm.category_code FROM category_master cm "
+                "JOIN subcategory_master sm ON sm.category_code=cm.category_code "
+                "WHERE cm.category_code=%s AND cm.is_active=1 "
+                "AND sm.subcategory_code=%s AND sm.is_active=1 LIMIT 1",
+                (category_code, subcategory_code),
+            )
+            if not cursor.fetchone():
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "쿠폰 카테고리를 확인해 주세요.")
         try:
             expires_value = _clean_datetime(expires_at)
         except (ValueError, TypeError):
@@ -1359,10 +1648,11 @@ class Handler(BaseHTTPRequestHandler):
         coupon_id = str(uuid.uuid4())
         cursor.execute(
             "INSERT INTO coupons (coupon_public_id, merchant_ref, store_public_id, title, status, discount_type, discount_value, "
-            "expires_at, issued_count, claimed_count, rules_json, target_region_codes, created_at) "
-            "VALUES (%s, %s, %s, %s, 'draft', %s, %s, %s, %s, 0, %s, %s, NOW(6))",
+            "expires_at, issued_count, claimed_count, rules_json, category_code, subcategory_code, target_region_codes, created_at) "
+            "VALUES (%s, %s, %s, %s, 'draft', %s, %s, %s, %s, 0, %s, %s, %s, %s, NOW(6))",
             (coupon_id, store["merchant_ref"], store_public_id, title.strip(), discount_type, discount_value,
              expires_value, issued_count, json.dumps(rules, ensure_ascii=False, separators=(",", ":")),
+             category_code, subcategory_code,
              json.dumps(target_region_codes, separators=(",", ":")) if target_region_codes is not None else None),
         )
         conn.commit()
@@ -1372,11 +1662,13 @@ class Handler(BaseHTTPRequestHandler):
             "discountValue": discount_value, "expiresAt": expires_value.isoformat(timespec="seconds"),
             "issuedCount": issued_count, "claimedCount": 0,
             "targetRegionCodes": target_region_codes,
+            "categoryCode": category_code, "subcategoryCode": subcategory_code,
         })
 
     def _publish_coupon(self, conn, cursor, store, store_public_id, coupon_public_id, idempotency_key):
         cursor.execute(
-            "SELECT coupon_public_id, title, status, issued_count FROM coupons "
+            "SELECT coupon_public_id, title, status, issued_count, target_region_codes, "
+            "category_code, subcategory_code FROM coupons "
             "WHERE store_public_id = %s AND coupon_public_id = %s FOR UPDATE",
             (store_public_id, coupon_public_id),
         )
@@ -1384,6 +1676,15 @@ class Handler(BaseHTTPRequestHandler):
         if not coupon:
             conn.rollback()
             return self.error(404, "NOT_FOUND", "쿠폰을 찾을 수 없습니다.")
+        target_region_codes = coupon.get("target_region_codes")
+        if isinstance(target_region_codes, str):
+            try:
+                target_region_codes = json.loads(target_region_codes)
+            except (TypeError, ValueError):
+                target_region_codes = False
+        if not self._target_region_codes_are_active(cursor, target_region_codes):
+            conn.rollback()
+            return self.error(400, "INVALID_REQUEST", "쿠폰 지역을 확인해 주세요.")
         cursor.execute(
             "SELECT coupon_public_id, entry_type FROM wallet_deposits "
             "WHERE store_public_id = %s AND idempotency_key = %s",
@@ -1403,6 +1704,26 @@ class Handler(BaseHTTPRequestHandler):
         if coupon["status"] != "draft":
             conn.rollback()
             return self.error(409, "CONFLICT", "현재 쿠폰 상태에서는 게시할 수 없습니다.")
+        category_code = coupon.get("category_code")
+        subcategory_code = coupon.get("subcategory_code")
+        if (category_code is None) != (subcategory_code is None):
+            conn.rollback()
+            return self.error(400, "INVALID_REQUEST", "쿠폰 카테고리를 확인해 주세요.")
+        if category_code is not None:
+            if (not isinstance(category_code, str) or not category_code
+                    or not isinstance(subcategory_code, str) or not subcategory_code):
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "쿠폰 카테고리를 확인해 주세요.")
+            cursor.execute(
+                "SELECT cm.category_code FROM category_master cm "
+                "JOIN subcategory_master sm ON sm.category_code=cm.category_code "
+                "WHERE cm.category_code=%s AND cm.is_active=1 "
+                "AND sm.subcategory_code=%s AND sm.is_active=1 LIMIT 1 FOR UPDATE",
+                (category_code, subcategory_code),
+            )
+            if not cursor.fetchone():
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "쿠폰 카테고리를 확인해 주세요.")
         cursor.execute(
             "SELECT lot_uuid FROM wallet_credit_lots WHERE store_public_id = %s "
             "AND expires_at <= NOW(6) AND clawback_at IS NULL "

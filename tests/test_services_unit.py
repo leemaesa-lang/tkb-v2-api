@@ -220,6 +220,133 @@ class ConsumerApiTests(unittest.TestCase):
         handler.send_json.assert_called_once_with(200, {"ok": True})
         db.assert_not_called()
 
+    def test_public_region_catalogue_has_exact_wrapper_and_parent_level_filters(self):
+        handler = _handler(self.api.Handler, "/api/v1/regions?parentCode=1100000000&level=3")
+        cursor = Mock()
+        cursor.fetchall.return_value = [
+            {"region_code": "1100000001", "parent_region_code": "1100000000",
+             "sido_name": "서울특별시", "sigungu_name": "종로구", "dong_name": "청운동", "is_active": 1},
+            {"region_code": "1100000002", "parent_region_code": None,
+             "sido_name": "서울특별시", "sigungu_name": "중구", "dong_name": "", "is_active": 1},
+        ]
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.object(self.api, "db", return_value=connection):
+            handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {"regions": [{
+            "regionCode": "1100000001", "parentRegionCode": "1100000000",
+            "codeSystem": "TKB_REGION10", "level": 3,
+            "sidoName": "서울특별시", "sigunguName": "종로구", "dongName": "청운동",
+            "isActive": True,
+        }]}))
+        self.assertIn("is_active=1", cursor.execute.call_args.args[0])
+        self.assertIn("CHAR_LENGTH(region_code)=10", cursor.execute.call_args.args[0])
+        self.assertIn("REGEXP BINARY '^[0-9]{10}$'", cursor.execute.call_args.args[0])
+        self.assertNotIn("Authorization", handler.headers)
+        connection.commit.assert_called_once()
+
+    def test_address_search_fails_closed_without_server_juso_key(self):
+        handler = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=서울")
+        with patch.dict(os.environ, {"JUSO_API_KEY": ""}, clear=True):
+            with patch.object(self.api.urllib.request, "urlopen") as urlopen:
+                with patch.object(self.api, "db") as db:
+                    handler.do_GET()
+        self.assertEqual(handler.responses, [(503, {"error": "service_unavailable"})])
+        urlopen.assert_not_called()
+        db.assert_not_called()
+
+    def test_address_search_maps_only_verified_provider_codes_and_returns_nullable_fields(self):
+        handler = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=주소&page=1&pageSize=20")
+        provider = {
+            "results": {
+                "common": {"errorCode": "0", "totalCount": "1"},
+                "juso": [{
+                    "roadAddr": "도로명 주소", "roadAddrPart1": "도로명 기본 주소", "roadAddrPart2": "",
+                    "jibunAddr": "지번 주소", "zipNo": "00000", "siNm": "시도", "sggNm": "",
+                    "emdNm": "동", "admCd": "opaque-provider-code", "rnMgtSn": "", "bdMgtSn": None,
+                }],
+            },
+        }
+        response = io.BytesIO(json.dumps(provider).encode("utf-8"))
+        cursor = Mock()
+        cursor.fetchall.return_value = [{"source_code": "opaque-provider-code", "region_code": "0123456789"}]
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, {"JUSO_API_KEY": "unit-only-key"}, clear=True):
+            with patch.object(self.api.urllib.request, "urlopen", return_value=response):
+                with patch.object(self.api, "db", return_value=connection):
+                    handler.do_GET()
+        status, body = handler.responses[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(body["items"][0]["providerAdmCd"], "opaque-provider-code")
+        self.assertEqual(body["items"][0]["regionCode"], "0123456789")
+        self.assertEqual(body["items"][0]["regionMappingStatus"], "MAPPED")
+        self.assertIsNone(body["items"][0]["roadAddressExtra"])
+        self.assertIsNone(body["items"][0]["roadCode"])
+        self.assertIsNone(body["items"][0]["buildingManagementNumber"])
+        mapping_sql = cursor.execute.call_args.args[0]
+        self.assertIn("mapping.is_verified=1", mapping_sql)
+        self.assertIn("mapping.valid_from<=CURRENT_TIMESTAMP(6)", mapping_sql)
+        self.assertIn("mapping.valid_to>CURRENT_TIMESTAMP(6)", mapping_sql)
+        self.assertIn("JOIN region_master AS destination", mapping_sql)
+        self.assertIn("destination.is_active=1", mapping_sql)
+        self.assertIn("CHAR_LENGTH(destination.region_code)=10", mapping_sql)
+        self.assertEqual(cursor.execute.call_args.args[1][0], "JUSO_ADM_CD")
+        connection.commit.assert_called_once()
+
+    def test_address_search_keeps_ambiguous_verified_mappings_unmapped(self):
+        handler = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=주소")
+        provider = {"results": {
+            "common": {"errorCode": "0", "totalCount": "1"},
+            "juso": [{
+                "roadAddr": "도로명", "roadAddrPart1": "기본", "roadAddrPart2": "",
+                "jibunAddr": "지번", "zipNo": "00000", "siNm": "시도", "sggNm": "",
+                "emdNm": "동", "admCd": "opaque-ambiguous-code", "rnMgtSn": "", "bdMgtSn": "",
+            }],
+        }}
+        cursor = Mock()
+        cursor.fetchall.return_value = [
+            {"source_code": "opaque-ambiguous-code", "region_code": "0123456789"},
+            {"source_code": "opaque-ambiguous-code", "region_code": "9876543210"},
+        ]
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, {"JUSO_API_KEY": "unit-only-key"}, clear=True):
+            with patch.object(self.api.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(provider).encode())):
+                with patch.object(self.api, "db", return_value=connection):
+                    handler.do_GET()
+        item = handler.responses[0][1]["items"][0]
+        self.assertIsNone(item["regionCode"])
+        self.assertEqual(item["regionMappingStatus"], "UNMAPPED")
+        mapping_sql = cursor.execute.call_args.args[0]
+        self.assertIn("mapping.is_verified=1", mapping_sql)
+        self.assertIn("mapping.valid_to IS NULL OR mapping.valid_to>CURRENT_TIMESTAMP(6)", mapping_sql)
+        self.assertIn("destination.is_active=1", mapping_sql)
+
+    def test_address_search_rejects_unapproved_parameters_before_provider_call(self):
+        handler = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=주소&confmKey=client-value")
+        with patch.dict(os.environ, {"JUSO_API_KEY": "unit-only-key"}, clear=True):
+            with patch.object(self.api.urllib.request, "urlopen") as urlopen:
+                handler.do_GET()
+        self.assertEqual(handler.responses, [(400, {"error": "invalid_request"})])
+        urlopen.assert_not_called()
+
+    def test_public_category_catalogue_has_exact_wrapper_and_ordered_active_queries(self):
+        handler = _handler(self.api.Handler, "/api/v1/categories")
+        cursor = Mock()
+        cursor.fetchall.side_effect = [
+            [{"category_code": "food", "category_name": "식음료"}],
+            [{"category_code": "food", "subcategory_code": "korean", "subcategory_name": "한식"}],
+        ]
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.object(self.api, "db", return_value=connection):
+            handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {"categories": [{
+            "categoryCode": "food", "categoryName": "식음료",
+            "subcategories": [{"subcategoryCode": "korean", "subcategoryName": "한식"}],
+        }]}))
+        sql = " ".join(call.args[0] for call in cursor.execute.call_args_list)
+        self.assertIn("WHERE is_active=1 ORDER BY sort_order, category_code", sql)
+        self.assertIn("sm.is_active=1 AND cm.is_active=1", sql)
+        connection.commit.assert_called_once()
+
     def test_staging_guest_requires_enablement_exact_ip_and_https_proxy(self):
         handler = _handler(
             self.api.Handler, self.api.STAGING_GUEST_PATH,
@@ -354,9 +481,13 @@ class ConsumerApiTests(unittest.TestCase):
         row = {
             "coupon_public_id": "coupon-region-1", "title": "Gangnam", "status": "published",
             "target_region_codes": json.dumps(["1168010100", "1168010300"]),
+            "category_code": "food", "subcategory_code": "korean",
         }
         dto = self.api.public_coupon_dto(row)
         self.assertEqual(dto["region_codes"], ["1168010100", "1168010300"])
+        self.assertEqual(dto["targetRegionCodes"], ["1168010100", "1168010300"])
+        self.assertEqual(dto["categoryCode"], "food")
+        self.assertEqual(dto["subcategoryCode"], "korean")
         self.assertEqual(dto["id"], "coupon-region-1")
         self.assertIsNone(self.api.public_coupon_dto({
             "coupon_public_id": "coupon-unassigned", "title": "Unassigned", "status": "published",
@@ -368,7 +499,7 @@ class ConsumerApiTests(unittest.TestCase):
                 "target_region_codes": json.dumps(["Gangnam"]),
             })
 
-    def test_public_coupon_dto_includes_store_address_and_validated_consumer_category(self):
+    def test_public_coupon_dto_preserves_legacy_category_fields_without_taxonomy_guessing(self):
         dto = self.api.public_coupon_dto({
             "coupon_public_id": "coupon-address", "title": "Address", "status": "published",
             "address": "서울특별시 강남구 테헤란로 1, 2층", "store_name": "Unit Store",
@@ -377,12 +508,12 @@ class ConsumerApiTests(unittest.TestCase):
         self.assertEqual(dto["address"], "서울특별시 강남구 테헤란로 1, 2층")
         self.assertEqual(dto["category_id"], "food")
         self.assertEqual(dto["sub_category"], "한식")
-        invalid = self.api.public_coupon_dto({
+        legacy_unknown = self.api.public_coupon_dto({
             "coupon_public_id": "coupon-invalid-category", "title": "Invalid", "status": "published",
             "rules_json": {"categoryId": "food", "subCategory": "호텔"},
         })
-        self.assertIsNone(invalid["category_id"])
-        self.assertIsNone(invalid["sub_category"])
+        self.assertEqual(legacy_unknown["category_id"], "food")
+        self.assertEqual(legacy_unknown["sub_category"], "호텔")
 
     def test_public_coupon_query_joins_the_coupon_store_id_for_address(self):
         handler = _handler(self.api.Handler, "/api/public/coupons")
@@ -629,6 +760,146 @@ class MerchantApiTests(unittest.TestCase):
         handler = _handler(self.api.Handler, "/health")
         handler.do_GET()
         handler.send_json.assert_called_once_with(200, {"ok": True})
+
+    def test_public_region_catalogue_queries_only_active_ten_digit_codes(self):
+        handler = _handler(self.api.Handler, "/api/v1/regions")
+        cursor = Mock()
+        cursor.fetchall.return_value = [{
+            "region_code": "1100000001", "parent_region_code": "1100000000",
+            "sido_name": "서울특별시", "sigungu_name": "종로구", "dong_name": "청운동",
+            "is_active": 1,
+        }]
+        connection = self._conn(cursor)
+        with patch.object(self.api, "db", return_value=connection):
+            handler.do_GET()
+        self.assertEqual(handler.responses[0][0], 200)
+        sql = cursor.execute.call_args.args[0]
+        self.assertIn("is_active=1", sql)
+        self.assertIn("CHAR_LENGTH(region_code)=10", sql)
+        self.assertIn("REGEXP BINARY '^[0-9]{10}$'", sql)
+
+    def test_public_categories_route_returns_wrapped_active_masters(self):
+        handler = _handler(self.api.Handler, "/api/v1/categories")
+        cursor = Mock()
+        cursor.fetchall.side_effect = [
+            [{"category_code": "food", "category_name": "식음료"}],
+            [{"category_code": "food", "subcategory_code": "korean", "subcategory_name": "한식"}],
+        ]
+        connection = self._conn(cursor)
+        with patch.object(self.api, "db", return_value=connection):
+            handler.do_GET()
+        self.assertEqual(handler.responses, [(200, {"categories": [{
+            "categoryCode": "food", "categoryName": "식음료",
+            "subcategories": [{"subcategoryCode": "korean", "subcategoryName": "한식"}],
+        }]})])
+        self.assertEqual(cursor.execute.call_count, 2)
+        self.assertTrue(all(call.args[0].lstrip().startswith("SELECT") for call in cursor.execute.call_args_list))
+
+    def test_address_search_rejects_unknown_parameters_before_provider_call(self):
+        for path in (
+            "/api/v1/addresses/search?keyword=주소&extra=value",
+            "/api/v1/addresses/search?keyword=주소&keyword=중복",
+        ):
+            with self.subTest(path=path):
+                handler = _handler(self.api.Handler, path)
+                with patch.object(self.api, "db") as database:
+                    with patch.object(self.api.urllib.request, "urlopen") as urlopen:
+                        handler.do_GET()
+                self.assertEqual(handler.responses[0][0], 400)
+                database.assert_not_called()
+                urlopen.assert_not_called()
+
+    def test_juso_search_maps_only_verified_current_codes_and_returns_exact_wrapper(self):
+        handler = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=%20%EC%A2%85%EB%A1%9C%20&page=2&pageSize=5")
+        provider = {"results": {
+            "common": {"errorCode": "0", "totalCount": "2"},
+            "juso": [
+                {"roadAddr": "도로명", "roadAddrPart1": "기본", "roadAddrPart2": "추가",
+                 "jibunAddr": "지번", "zipNo": "03100", "siNm": "서울", "sggNm": "종로구",
+                 "emdNm": "청운동", "admCd": "1100000001", "rnMgtSn": "1100000000",
+                 "bdMgtSn": "1111010100100010000"},
+                {"roadAddr": "다른 주소", "roadAddrPart1": "다른 기본", "roadAddrPart2": "",
+                 "jibunAddr": "다른 지번", "zipNo": "03101", "siNm": "서울", "sggNm": "종로구",
+                 "emdNm": "효자동", "admCd": "1100000002", "rnMgtSn": "1100000001",
+                 "bdMgtSn": "1111010200100010000"},
+            ],
+        }}
+        response = io.BytesIO(json.dumps(provider).encode("utf-8"))
+        cursor = Mock()
+        cursor.fetchall.return_value = [{"source_code": "1100000001", "region_code": "1100000001"}]
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(self.api.CFG, {"JUSO_API_KEY": "unit-juso-secret"}):
+            with patch.object(self.api.urllib.request, "urlopen", return_value=response) as urlopen:
+                with patch.object(self.api, "db", return_value=connection):
+                    handler.do_GET()
+        expected_item = {
+            "roadAddress": "도로명", "roadAddressBase": "기본", "roadAddressExtra": "추가",
+            "jibunAddress": "지번", "postalCode": "03100", "sidoName": "서울",
+            "sigunguName": "종로구", "emdName": "청운동", "providerAdmCd": "1100000001",
+            "regionCode": "1100000001", "regionMappingStatus": "MAPPED",
+            "roadCode": "1100000000", "buildingManagementNumber": "1111010100100010000",
+        }
+        expected_unmapped = {
+            "roadAddress": "다른 주소", "roadAddressBase": "다른 기본", "roadAddressExtra": None,
+            "jibunAddress": "다른 지번", "postalCode": "03101", "sidoName": "서울",
+            "sigunguName": "종로구", "emdName": "효자동", "providerAdmCd": "1100000002",
+            "regionCode": None, "regionMappingStatus": "UNMAPPED",
+            "roadCode": "1100000001", "buildingManagementNumber": "1111010200100010000",
+        }
+        self.assertEqual(handler.responses, [(200, {
+            "items": [expected_item, expected_unmapped], "page": 2, "pageSize": 5, "totalCount": 2,
+        })])
+        request = urlopen.call_args.args[0]
+        self.assertTrue(request.full_url.startswith("https://business.juso.go.kr/addrlink/addrLinkApi.do?"))
+        self.assertIn("confmKey=unit-juso-secret", request.full_url)
+        self.assertIn("is_verified=1", cursor.execute.call_args.args[0])
+        self.assertIn("valid_from<=CURRENT_TIMESTAMP(6)", cursor.execute.call_args.args[0])
+        self.assertIn("JOIN region_master AS destination", cursor.execute.call_args.args[0])
+        self.assertIn("destination.is_active=1", cursor.execute.call_args.args[0])
+        self.assertIn("CHAR_LENGTH(destination.region_code)=10", cursor.execute.call_args.args[0])
+        self.assertEqual(cursor.execute.call_args.args[1][0], "JUSO_ADM_CD")
+        self.assertNotIn("unit-juso-secret", json.dumps(handler.responses, ensure_ascii=False))
+
+    def test_juso_search_fails_closed_when_key_missing_or_provider_rejects_key(self):
+        missing_key = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=road")
+        with patch.dict(self.api.CFG, {"JUSO_API_KEY": ""}):
+            with patch.dict(os.environ, {"JUSO_API_KEY": ""}, clear=False):
+                with patch.object(self.api.urllib.request, "urlopen") as urlopen:
+                    missing_key.do_GET()
+        self.assertEqual(missing_key.responses[0][0], 503)
+        urlopen.assert_not_called()
+
+        rejected = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=road")
+        failure = {"results": {"common": {"errorCode": "E0001", "errorMessage": "invalid key"}, "juso": []}}
+        with patch.dict(self.api.CFG, {"JUSO_API_KEY": "invalid-unit-key"}):
+            with patch.object(self.api.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(failure).encode())):
+                rejected.do_GET()
+        self.assertEqual(rejected.responses[0][0], 503)
+        self.assertNotIn("invalid-unit-key", json.dumps(rejected.responses))
+
+        timed_out = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=road")
+        with patch.dict(self.api.CFG, {"JUSO_API_KEY": "unit-juso-key"}):
+            with patch.object(self.api.urllib.request, "urlopen", side_effect=TimeoutError):
+                timed_out.do_GET()
+        self.assertEqual(timed_out.responses[0][0], 503)
+        self.assertNotIn("unit-juso-key", json.dumps(timed_out.responses))
+
+    def test_juso_search_rejects_success_payload_missing_required_address_fields(self):
+        handler = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=road")
+        payload = {"results": {
+            "common": {"errorCode": "0", "totalCount": "1"},
+            "juso": [{
+                "roadAddrPart1": "도로명 기본", "jibunAddr": "지번", "zipNo": "03100",
+                "siNm": "서울", "sggNm": "종로구", "emdNm": "청운동", "admCd": "1100000001",
+            }],
+        }}
+        with patch.dict(self.api.CFG, {"JUSO_API_KEY": "unit-juso-key"}):
+            with patch.object(self.api.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())):
+                with patch.object(self.api, "db") as database:
+                    handler.do_GET()
+        self.assertEqual(handler.responses[0][0], 503)
+        database.assert_not_called()
+        self.assertNotIn("unit-juso-key", json.dumps(handler.responses))
 
     def test_business_jwt_requires_business_role_subject_and_hs256_signature(self):
         token = self._token()
@@ -920,6 +1191,59 @@ class MerchantApiTests(unittest.TestCase):
                              for call in cursor.execute.call_args_list))
         connection.rollback.assert_called_once()
         connection.commit.assert_not_called()
+
+    def test_publish_rejects_coupon_with_unknown_region_target(self):
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"},
+            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft",
+             "issued_count": 2, "target_region_codes": json.dumps(["9999999999"])},
+        ]
+        cursor.fetchall.return_value = []
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons/coupon-path/publish",
+            {"Authorization": "Bearer " + self._token(), "Idempotency-Key": "unit-key-invalid-region"},
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        self.assertEqual(handler.responses[0], (400, {
+            "code": "INVALID_REQUEST", "message": "쿠폰 지역을 확인해 주세요."
+        }))
+        self.assertIn("region_master", cursor.execute.call_args_list[2].args[0])
+        self.assertFalse(any("wallet_deposits" in call.args[0] for call in cursor.execute.call_args_list))
+        connection.rollback.assert_called_once()
+
+    def test_publish_rejects_coupon_with_inactive_category_pair(self):
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"store_public_id": "store-path", "merchant_ref": "internal-ref"},
+            {"coupon_public_id": "coupon-path", "title": "Unit", "status": "draft",
+             "issued_count": 2, "target_region_codes": None,
+             "category_code": "CAT-1", "subcategory_code": "SUB-1"},
+            None,  # no prior idempotency-key ledger entry
+            None,  # category pair is inactive or missing
+        ]
+        cursor.fetchall.return_value = []
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons/coupon-path/publish",
+            {"Authorization": "Bearer " + self._token(), "Idempotency-Key": "unit-key-inactive-category"},
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        self.assertEqual(handler.responses[0], (400, {
+            "code": "INVALID_REQUEST", "message": "쿠폰 카테고리를 확인해 주세요."
+        }))
+        category_sql, category_params = cursor.execute.call_args_list[3].args
+        self.assertIn("category_master", category_sql)
+        self.assertIn("subcategory_master", category_sql)
+        self.assertIn("FOR UPDATE", category_sql)
+        self.assertEqual(category_params, ("CAT-1", "SUB-1"))
+        self.assertFalse(any("INSERT INTO wallet_deposits" in call.args[0] for call in cursor.execute.call_args_list))
+        connection.rollback.assert_called_once()
 
     def test_event_credit_grant_accepts_large_positive_integer_and_records_expiry_lot(self):
         grant_time = datetime(2027, 1, 1, 12, 0, 0)
@@ -1243,10 +1567,13 @@ class MerchantApiTests(unittest.TestCase):
         row = {"coupon_public_id": "coupon-1", "merchant_ref": "internal-ref", "title": "Unit",
                "status": "DRAFT", "discount_type": "AMOUNT", "discount_value": 500,
                "expires_at": "2027-02-01T00:00:00Z", "issued_count": 4, "claimed_count": 1,
-               "rules_json": json.dumps(rules), "target_region_codes": json.dumps(["1168010100"])}
+               "rules_json": json.dumps(rules), "target_region_codes": json.dumps(["1168010100"]),
+               "category_code": "food", "subcategory_code": "korean"}
         dto = handler._coupon_dto(row, "store-path")
         self.assertEqual(dto["rulesJson"], rules)
         self.assertEqual(dto["targetRegionCodes"], ["1168010100"])
+        self.assertEqual(dto["categoryCode"], "food")
+        self.assertEqual(dto["subcategoryCode"], "korean")
         self.assertNotIn("merchant_ref", dto)
         self.assertNotIn("id", dto)
 
@@ -1255,6 +1582,7 @@ class MerchantApiTests(unittest.TestCase):
             "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
             "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
             "rulesJson": {"minimumPurchase": 1000}, "targetRegionCodes": ["1168010100", "1168010300"],
+            "categoryCode": "food", "subcategoryCode": "korean",
             "merchant_ref": "attacker-ref",
         }).encode()
         cursor = Mock()
@@ -1262,6 +1590,9 @@ class MerchantApiTests(unittest.TestCase):
             "store_public_id": "store-path", "merchant_ref": "verified-internal-ref",
             "store_name": "Unit", "industry": None, "phone": None, "status": "ACTIVE",
         }
+        cursor.fetchall.return_value = [
+            {"region_code": "1168010100"}, {"region_code": "1168010300"},
+        ]
         connection = self._conn(cursor)
         handler = _handler(
             self.api.Handler, "/api/v1/business/stores/store-path/coupons",
@@ -1276,14 +1607,75 @@ class MerchantApiTests(unittest.TestCase):
         self.assertEqual(response["storePublicId"], "store-path")
         self.assertEqual(response["status"], "draft")
         self.assertEqual(response["targetRegionCodes"], ["1168010100", "1168010300"])
-        insert_sql, insert_params = cursor.execute.call_args_list[1].args
+        self.assertEqual(response["categoryCode"], "food")
+        self.assertEqual(response["subcategoryCode"], "korean")
+        insert_sql, insert_params = cursor.execute.call_args_list[-1].args
         self.assertIn("INSERT INTO coupons", insert_sql)
         self.assertIn("target_region_codes", insert_sql)
+        self.assertIn("category_code, subcategory_code", insert_sql)
         self.assertEqual(insert_params[1], "verified-internal-ref")
+        self.assertEqual(insert_params[9:11], ("food", "korean"))
         self.assertEqual(json.loads(insert_params[-1]), ["1168010100", "1168010300"])
+        region_sql = cursor.execute.call_args_list[1].args[0]
+        self.assertIn("FROM region_master WHERE is_active=1", region_sql)
+        self.assertIn("CHAR_LENGTH(region_code)=10", region_sql)
+        self.assertIn("REGEXP BINARY '^[0-9]{10}$'", region_sql)
         self.assertNotIn("attacker-ref", repr(insert_params))
         self.assertNotIn("attacker-header", repr(insert_params))
         connection.commit.assert_called_once()
+
+    def test_coupon_creation_accepts_legacy_payload_without_optional_category_fields(self):
+        body = json.dumps({
+            "title": "Legacy unit coupon", "discountType": "FIXED", "discountValue": 500,
+            "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
+            "rulesJson": {"minimumPurchase": 1000},
+        }).encode()
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "store_public_id": "store-path", "merchant_ref": "verified-internal-ref",
+            "store_name": "Unit", "industry": None, "phone": None, "status": "ACTIVE",
+        }
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body,
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        status, response = handler.responses[0]
+        self.assertEqual(status, 201)
+        self.assertIsNone(response["categoryCode"])
+        self.assertIsNone(response["subcategoryCode"])
+        insert_sql, insert_params = cursor.execute.call_args_list[-1].args
+        self.assertIn("category_code, subcategory_code", insert_sql)
+        self.assertEqual(insert_params[9:11], (None, None))
+        connection.commit.assert_called_once()
+
+    def test_coupon_creation_rejects_partial_category_pair(self):
+        body = json.dumps({
+            "title": "Partial category coupon", "discountType": "FIXED", "discountValue": 500,
+            "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
+            "rulesJson": {"minimumPurchase": 1000}, "categoryCode": "food",
+        }).encode()
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "store_public_id": "store-path", "merchant_ref": "verified-internal-ref",
+            "store_name": "Unit", "industry": None, "phone": None, "status": "ACTIVE",
+        }
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body,
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        self.assertEqual(handler.responses[0][0], 400)
+        self.assertEqual(handler.responses[0][1]["code"], "INVALID_REQUEST")
+        self.assertEqual(cursor.execute.call_count, 1)
+        connection.rollback.assert_called_once()
+        connection.commit.assert_not_called()
 
     def test_coupon_creation_rejects_unverified_region_labels(self):
         body = json.dumps({
@@ -1308,6 +1700,63 @@ class MerchantApiTests(unittest.TestCase):
             "code": "INVALID_REQUEST", "message": "쿠폰 정보를 확인해 주세요."
         }))
         self.assertEqual(cursor.execute.call_count, 1)
+
+    def test_coupon_creation_rejects_inactive_or_wrong_parent_category_pair(self):
+        body = json.dumps({
+            "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
+            "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
+            "rulesJson": {"minimumPurchase": 1000},
+            "categoryCode": "food", "subcategoryCode": "not-a-food-subcategory",
+        }).encode()
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"store_public_id": "store-path", "merchant_ref": "verified-internal-ref",
+             "store_name": "Unit", "industry": None, "phone": None, "status": "ACTIVE"},
+            None,
+        ]
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body,
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        self.assertEqual(handler.responses[0][0], 400)
+        self.assertEqual(handler.responses[0][1]["code"], "INVALID_REQUEST")
+        category_sql = cursor.execute.call_args_list[1].args[0]
+        self.assertIn("cm.is_active=1", category_sql)
+        self.assertIn("sm.is_active=1", category_sql)
+        self.assertIn("JOIN subcategory_master sm ON sm.category_code=cm.category_code", category_sql)
+        self.assertFalse(any("INSERT INTO coupons" in call.args[0] for call in cursor.execute.call_args_list))
+
+    def test_coupon_creation_rejects_unknown_region_target_before_insert(self):
+        body = json.dumps({
+            "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
+            "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
+            "rulesJson": {"minimumPurchase": 1000}, "targetRegionCodes": ["9999999999"],
+            "categoryCode": "food", "subcategoryCode": "korean",
+        }).encode()
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "store_public_id": "store-path", "merchant_ref": "verified-internal-ref",
+            "store_name": "Unit", "industry": None, "phone": None, "status": "ACTIVE",
+        }
+        cursor.fetchall.return_value = []
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body,
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        self.assertEqual(handler.responses[0], (400, {
+            "code": "INVALID_REQUEST", "message": "쿠폰 지역을 확인해 주세요."
+        }))
+        self.assertIn("is_active=1", cursor.execute.call_args_list[1].args[0])
+        self.assertFalse(any("INSERT INTO coupons" in call.args[0] for call in cursor.execute.call_args_list))
+        connection.rollback.assert_called_once()
 
     def test_wallet_ledger_returns_documented_six_field_rows_for_owned_store(self):
         cursor = Mock()
@@ -1612,6 +2061,37 @@ class DashboardApiTests(unittest.TestCase):
         )
         query_ro.assert_called_once_with("SELECT COUNT(*) FROM region_master WHERE is_active=1;")
 
+    def test_dashboard_public_regions_v1_wrapper_and_filters_are_separate_from_legacy_route(self):
+        handler = _handler(self.api.Handler, "/api/v1/regions?parentCode=1100000000&level=3")
+        rows = [
+            ["1100000001", "1100000000", "서울특별시", "종로구", "청운동", "1"],
+            ["1100000002", "", "서울특별시", "중구", "", "1"],
+            ["11000000001", "1100000000", "서울특별시", "종로구", "청운동", "1"],
+        ]
+        with patch.object(self.api, "query_ro", return_value=rows) as query_ro:
+            handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {"regions": [{
+            "regionCode": "1100000001", "parentRegionCode": "1100000000",
+            "codeSystem": "TKB_REGION10", "level": 3,
+            "sidoName": "서울특별시", "sigunguName": "종로구", "dongName": "청운동",
+            "isActive": True,
+        }]}))
+        self.assertIn("is_active=1", query_ro.call_args.args[0])
+        self.assertIn("CHAR_LENGTH(region_code)=10", query_ro.call_args.args[0])
+
+    def test_dashboard_public_categories_v1_wrapper(self):
+        handler = _handler(self.api.Handler, "/api/v1/categories")
+        with patch.object(self.api, "query_ro", side_effect=[
+            [["food", "식음료"]], [["food", "korean", "한식"]],
+        ]) as query_ro:
+            handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {"categories": [{
+            "categoryCode": "food", "categoryName": "식음료",
+            "subcategories": [{"subcategoryCode": "korean", "subcategoryName": "한식"}],
+        }]}))
+        self.assertEqual(query_ro.call_count, 2)
+        self.assertTrue(all(call.args[0].lstrip().startswith("SELECT") for call in query_ro.call_args_list))
+
     def test_regions_returns_only_active_region_projection(self):
         handler = _handler(self.api.Handler, "/api/regions")
         rows = [["1100000000", "서울특별시", "", ""]]
@@ -1623,7 +2103,8 @@ class DashboardApiTests(unittest.TestCase):
         )
         query = query_ro.call_args.args[0]
         self.assertIn("WHERE is_active = 1", query)
-        self.assertIn("LIMIT 200", query)
+        self.assertIn("ORDER BY region_code", query)
+        self.assertIn("LIMIT 200", query.upper())
 
     def test_public_coupon_list_is_unauthenticated_and_excludes_internal_fields(self):
         handler = _handler(self.api.Handler, "/api/public/coupons")
@@ -1631,7 +2112,8 @@ class DashboardApiTests(unittest.TestCase):
             "id": "123e4567-e89b-12d3-a456-426614174000", "title": "Unit", "status": "published",
             "image_url": None, "video_url": None, "thumbnail_url": None, "discount_type": "AMOUNT",
             "discount_value": 500, "expires_at": "2027-02-01", "issued_count": 4,
-            "claimed_count": 1, "store_name": "Unit Store", "rules": {"minimumPurchase": 1000},
+            "claimed_count": 1, "categoryCode": "CAT-1", "subcategoryCode": "SUB-1",
+            "store_name": "Unit Store", "rules": {"minimumPurchase": 1000},
         }
         with patch.object(self.api, "query_ro", return_value=[[json.dumps(coupon)]]) as query_ro:
             handler.do_GET()
@@ -1639,6 +2121,8 @@ class DashboardApiTests(unittest.TestCase):
         query = query_ro.call_args.args[0]
         self.assertIn("status = 'published'", query)
         self.assertIn("store_name", query)
+        self.assertIn("'categoryCode', c.category_code", query)
+        self.assertIn("'subcategoryCode', c.subcategory_code", query)
         self.assertNotIn("merchant_ref", coupon)
         with patch.object(self.api, "query_ro", return_value=[]) as query_ro:
             empty = _handler(self.api.Handler, "/api/public/coupons")
@@ -1716,6 +2200,8 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIn("CAST(COUNT(cc.id) AS UNSIGNED)", query_ro.call_args_list[1].args[0])
         self.assertIn("AS UNSIGNED)", query_ro.call_args_list[1].args[0])
 
+    def test_dashboard_aggregate_rejects_missing_scope_and_unlisted_store(self):
+        store_id = "store-public-unit"
         denied = _handler(
             self.api.Handler,
             f"/api/v1/dashboard/stores/{store_id}/coupons/aggregate",
@@ -1742,6 +2228,23 @@ class DashboardApiTests(unittest.TestCase):
             with patch.object(self.api, "query_ro") as query_ro:
                 unlisted.do_GET()
         self.assertEqual(unlisted.responses[0][0], 404)
+        query_ro.assert_not_called()
+
+    def test_business_staging_guest_token_cannot_authorize_dashboard_aggregate(self):
+        store_id = "store-public-unit"
+        token = _jwt({
+            "role": "business", "sub": "staging-guest", "scope": ["coupon_aggregate:read"],
+            "store_public_ids": [store_id], "exp": int(time.time()) + 300,
+        })
+        handler = _handler(
+            self.api.Handler,
+            f"/api/v1/dashboard/stores/{store_id}/coupons/aggregate",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro") as query_ro:
+                handler.do_GET()
+        self.assertEqual(handler.responses[0][0], 401)
         query_ro.assert_not_called()
 
     def test_membership_registration_keeps_expiry_null_when_signup_date_is_unknown(self):

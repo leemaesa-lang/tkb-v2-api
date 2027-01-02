@@ -1,7 +1,7 @@
 import base64, hashlib, hmac, json, os, re, secrets, subprocess, threading, time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 ENV = {}
 ENV_PATH = os.environ.get("DASHBOARD_ENV_PATH", "/opt/tkb-v2/dashboard/.env")
@@ -553,7 +553,8 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, {"ok": True})
 
     def do_GET(self):
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
         try:
             if path == "/health":
                 rows = query_ro("SELECT COUNT(*) FROM region_master WHERE is_active=1;")
@@ -564,6 +565,7 @@ class Handler(BaseHTTPRequestHandler):
                     "'image_url', NULL, 'video_url', NULL, 'thumbnail_url', NULL, "
                     "'discount_type', c.discount_type, 'discount_value', c.discount_value, "
                     "'expires_at', c.expires_at, 'issued_count', c.issued_count, 'claimed_count', c.claimed_count, "
+                    "'categoryCode', c.category_code, 'subcategoryCode', c.subcategory_code, "
                     "'store_name', (SELECT MAX(so.store_name) FROM store_ownerships so "
                     "WHERE so.merchant_ref=c.merchant_ref AND so.status='ACTIVE'), "
                     "'rules', JSON_EXTRACT(c.rules_json, '$')) "
@@ -577,6 +579,7 @@ class Handler(BaseHTTPRequestHandler):
                     "'image_url', NULL, 'video_url', NULL, 'thumbnail_url', NULL, "
                     "'discount_type', c.discount_type, 'discount_value', c.discount_value, "
                     "'expires_at', c.expires_at, 'issued_count', c.issued_count, 'claimed_count', c.claimed_count, "
+                    "'categoryCode', c.category_code, 'subcategoryCode', c.subcategory_code, "
                     "'store_name', (SELECT MAX(so.store_name) FROM store_ownerships so "
                     "WHERE so.merchant_ref=c.merchant_ref AND so.status='ACTIVE'), "
                     "'rules', JSON_EXTRACT(c.rules_json, '$')) FROM coupons c "
@@ -584,6 +587,63 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 if not rows: return self._send(404, {"error": "coupon_not_found"})
                 return self._send(200, {"coupon": json.loads(rows[0][0])})
+            if path == "/api/v1/regions":
+                params = parse_qs(parsed_url.query, keep_blank_values=True)
+                if any(len(params.get(key, [])) != 1 for key in ("parentCode", "level") if key in params):
+                    return self._send(400, {"error": "invalid_request"})
+                level = None
+                if "level" in params:
+                    raw_level = params["level"][0]
+                    if not re.fullmatch(r"[1-3]", raw_level):
+                        return self._send(400, {"error": "invalid_request"})
+                    level = int(raw_level)
+                parent_code = params.get("parentCode", [None])[0]
+                rows = query_ro(
+                    "SELECT region_code, COALESCE(parent_region_code, ''), sido_name, sigungu_name, dong_name, is_active "
+                    "FROM region_master WHERE is_active=1 AND CHAR_LENGTH(region_code)=10 "
+                    "AND BINARY region_code REGEXP BINARY '^[0-9]{10}$' "
+                    "ORDER BY region_code;"
+                )
+                regions = []
+                for row in rows:
+                    if not re.fullmatch(r"[0-9]{10}", row[0]):
+                        continue
+                    sido, sigungu, dong = row[2], row[3], row[4]
+                    level_value = 3 if dong.strip() else (2 if sigungu.strip() else 1)
+                    parent = row[1] or None
+                    if parent_code is not None and parent != parent_code:
+                        continue
+                    if level is not None and level_value != level:
+                        continue
+                    regions.append({
+                        "regionCode": row[0], "parentRegionCode": parent,
+                        "codeSystem": "TKB_REGION10", "level": level_value,
+                        "sidoName": sido, "sigunguName": sigungu, "dongName": dong,
+                        "isActive": str(row[5]) == "1",
+                    })
+                return self._send(200, {"regions": regions})
+            if path == "/api/v1/categories":
+                category_rows = query_ro(
+                    "SELECT category_code, category_name FROM category_master "
+                    "WHERE is_active=1 ORDER BY sort_order, category_code;"
+                )
+                subcategory_rows = query_ro(
+                    "SELECT sm.category_code, sm.subcategory_code, sm.subcategory_name "
+                    "FROM subcategory_master sm JOIN category_master cm "
+                    "ON cm.category_code=sm.category_code "
+                    "WHERE sm.is_active=1 AND cm.is_active=1 "
+                    "ORDER BY sm.category_code, sm.sort_order, sm.subcategory_code;"
+                )
+                grouped = {row[0]: [] for row in category_rows}
+                for row in subcategory_rows:
+                    if row[0] in grouped:
+                        grouped[row[0]].append({
+                            "subcategoryCode": row[1], "subcategoryName": row[2],
+                        })
+                return self._send(200, {"categories": [{
+                    "categoryCode": row[0], "categoryName": row[1],
+                    "subcategories": grouped[row[0]],
+                } for row in category_rows]})
             if path == "/api/regions":
                 rows = query_ro(
                     "SELECT region_code, sido_name, sigungu_name, dong_name "
