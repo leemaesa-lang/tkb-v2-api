@@ -1,4 +1,4 @@
-import base64, hashlib, hmac, json, os, re, secrets, subprocess, threading, time
+import base64, hashlib, hmac, ipaddress, json, os, re, secrets, subprocess, threading, time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -21,6 +21,45 @@ DASHBOARD_LOGIN_MAX_BODY_BYTES = 4096
 DASHBOARD_MEMBERSHIP_MAX_BODY_BYTES = 8192
 _dashboard_login_failures = {}
 _dashboard_login_lock = threading.Lock()
+
+
+def _internal_guest_context(handler):
+    """Resolve explicitly configured internal read scope or fail closed."""
+    try:
+        if os.getenv("APP_ENV") != "internal" or os.getenv("INTERNAL_GUEST_ENABLED", "").lower() != "true":
+            raise ValueError
+        database = ENV.get("DB_NAME", "")
+        requested_database = os.getenv("DB_NAME")
+        if requested_database and requested_database != database:
+            raise ValueError
+        allowed_databases = [item.strip() for item in os.getenv("INTERNAL_GUEST_ALLOWED_DB_NAMES", "").split(",")]
+        if (not database or not allowed_databases or any(not item for item in allowed_databases)
+                or database not in allowed_databases
+                or any(not re.fullmatch(r"[A-Za-z0-9_]+", item) for item in allowed_databases)):
+            raise ValueError
+        peer = ipaddress.ip_address(getattr(handler, "client_address", ("", 0))[0])
+        if not peer.is_loopback:
+            raise ValueError
+        raw_stores = os.getenv("INTERNAL_GUEST_STORE_PUBLIC_IDS", "")
+        stores = [item.strip() for item in raw_stores.split(",")]
+        if (not raw_stores.strip() or len(stores) > 100 or any(
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", item) for item in stores
+        ) or len(set(stores)) != len(stores)):
+            raise ValueError
+        return {"store_public_ids": stores}
+    except (ValueError, TypeError, KeyError):
+        raise RuntimeError("internal guest unavailable") from None
+
+
+def _internal_runtime_mode(handler):
+    if os.getenv("APP_ENV") != "internal":
+        return {"mode": "external", "loginRequired": True, "storePublicIds": []}
+    try:
+        context = _internal_guest_context(handler)
+    except RuntimeError:
+        return {"mode": "external", "loginRequired": True, "storePublicIds": []}
+    return {"mode": "internal", "loginRequired": False,
+            "storePublicIds": context["store_public_ids"]}
 
 
 def query_ro(sql):
@@ -122,6 +161,33 @@ def dashboard_actor(headers):
     return set(stores)
 
 
+def _dashboard_read_scope(handler, store_public_id, scope, allowlist_claim):
+    if "Authorization" not in handler.headers and os.getenv("APP_ENV") == "internal":
+        try:
+            store_ids = _internal_guest_context(handler)["store_public_ids"]
+        except RuntimeError:
+            return 503, None
+        return (None, store_ids) if store_public_id in store_ids else (404, None)
+    try:
+        claims = _dashboard_bearer_claims(handler.headers, scope)
+    except RuntimeError:
+        return 503, None
+    except PermissionError:
+        return 403, None
+    except Exception:
+        return 401, None
+    store_ids = claims.get("store_public_ids")
+    read_ids = claims.get(allowlist_claim)
+    if (not isinstance(store_ids, list) or not isinstance(read_ids, list)
+            or any(not isinstance(item, str) for item in store_ids + read_ids)):
+        return 401, None
+    if store_public_id not in store_ids:
+        return 404, None
+    if store_public_id not in read_ids:
+        return 403, None
+    return None, [store_public_id]
+
+
 def _parse_optional_allowlist(name, allowed_store_ids=None):
     raw = os.environ.get(name)
     if not isinstance(raw, str) or not raw.strip():
@@ -137,6 +203,9 @@ def _parse_optional_allowlist(name, allowed_store_ids=None):
 
 def _dashboard_admin_write_allowlists(store_ids):
     return {
+        "membership_read_store_public_ids": _parse_optional_allowlist(
+            "DASHBOARD_ADMIN_MEMBERSHIP_READ_STORE_PUBLIC_IDS", set(store_ids)
+        ),
         "membership_write_store_public_ids": _parse_optional_allowlist(
             "DASHBOARD_ADMIN_MEMBERSHIP_WRITE_STORE_PUBLIC_IDS", set(store_ids)
         ),
@@ -377,12 +446,15 @@ def _dashboard_login_clear_failures(client_ip):
 def _dashboard_issue_token(secret, store_ids, now=None, write_allowlists=None):
     issued_at = int(time.time() if now is None else now)
     write_allowlists = write_allowlists or {
+        "membership_read_store_public_ids": [],
         "membership_write_store_public_ids": [],
         "membership_write_consumer_refs": [],
         "wallet_write_store_public_ids": [],
         "wallet_read_store_public_ids": [],
     }
     scopes = ["coupon_aggregate:read"]
+    if write_allowlists["membership_read_store_public_ids"]:
+        scopes.append("membership:read")
     if (write_allowlists["membership_write_store_public_ids"]
             or write_allowlists["membership_write_consumer_refs"]):
         scopes.append("membership:write")
@@ -394,6 +466,7 @@ def _dashboard_issue_token(secret, store_ids, now=None, write_allowlists=None):
         "role": "dashboard_admin",
         "scope": scopes,
         "store_public_ids": store_ids,
+        "membership_read_store_public_ids": write_allowlists["membership_read_store_public_ids"],
         "membership_write_store_public_ids": write_allowlists["membership_write_store_public_ids"],
         "membership_write_consumer_refs": write_allowlists["membership_write_consumer_refs"],
         "wallet_read_store_public_ids": write_allowlists["wallet_read_store_public_ids"],
@@ -556,6 +629,50 @@ class Handler(BaseHTTPRequestHandler):
         parsed_url = urlparse(self.path)
         path = parsed_url.path
         try:
+            if path == "/api/v1/dashboard/runtime-mode":
+                return self._send(200, _internal_runtime_mode(self))
+            if path in {"/api/v1/dashboard/stores", "/api/v1/dashboard/stores/"}:
+                if os.getenv("APP_ENV") != "internal":
+                    return self._send(404, {"ok": False, "error": "not_found"})
+                if "Authorization" in self.headers:
+                    try:
+                        admin_claims = _dashboard_bearer_claims(self.headers, "coupon_aggregate:read")
+                    except RuntimeError:
+                        return self._send(503, {"error": "auth_unavailable"})
+                    except Exception:
+                        return self._send(401, {"error": "unauthorized"})
+                try:
+                    internal_context = _internal_guest_context(self)
+                except RuntimeError:
+                    return self._send(503, {"error": "guest_unavailable"})
+                store_ids = internal_context["store_public_ids"]
+                if "Authorization" in self.headers:
+                    token_store_ids = admin_claims.get("store_public_ids")
+                    if not isinstance(token_store_ids, list):
+                        return self._send(401, {"error": "unauthorized"})
+                    store_ids = [item for item in store_ids if item in token_store_ids]
+                if not store_ids:
+                    return self._send(200, {"stores": []})
+                ids_sql = ",".join(_sql_text(item) for item in store_ids)
+                rows = query_ro(
+                    "SELECT JSON_OBJECT("
+                    "'storePublicId', so.store_public_id, 'name', so.store_name, "
+                    "'industry', so.industry, 'phone', so.phone, 'status', so.status, "
+                    "'roadAddress', so.road_address, 'detailAddress', so.detail_address, "
+                    "'postalCode', so.postal_code, 'province', so.province, 'district', so.district, "
+                    "'administrativeDistrict', so.administrative_district, "
+                    "'administrativeCode', so.administrative_code, 'latitude', so.latitude, "
+                    "'longitude', so.longitude, 'locationConfirmed', so.location_confirmed, "
+                    "'extraAddress', so.extra_address, 'businessType', so.business_type, "
+                    "'businessKind', so.business_kind, 'regionCode', so.region_code, "
+                    "'regionCodeSystem', so.region_code_system, "
+                    "'categoryCode', so.category_code, 'subcategoryCode', so.subcategory_code) "
+                    "FROM store_ownerships AS so JOIN business_accounts AS ba "
+                    "ON ba.business_account_id=so.business_account_id "
+                    "WHERE so.status='ACTIVE' AND ba.status='ACTIVE' "
+                    "AND so.store_public_id IN (" + ids_sql + ") ORDER BY so.store_public_id;"
+                )
+                return self._send(200, {"stores": [json.loads(row[0]) for row in rows]})
             if path == "/health":
                 rows = query_ro("SELECT COUNT(*) FROM region_master WHERE is_active=1;")
                 return self._send(200, {"ok": True, "service": "dashboard-v2", "region_active": int(rows[0][0])})
@@ -600,7 +717,8 @@ class Handler(BaseHTTPRequestHandler):
                 parent_code = params.get("parentCode", [None])[0]
                 rows = query_ro(
                     "SELECT region_code, COALESCE(parent_region_code, ''), sido_name, sigungu_name, dong_name, is_active "
-                    "FROM region_master WHERE is_active=1 AND CHAR_LENGTH(region_code)=10 "
+                    "FROM region_master WHERE code_system='MOIS_ADMIN_DONG' AND is_active=1 "
+                    "AND CHAR_LENGTH(region_code)=10 "
                     "AND BINARY region_code REGEXP BINARY '^[0-9]{10}$' "
                     "ORDER BY region_code;"
                 )
@@ -617,7 +735,7 @@ class Handler(BaseHTTPRequestHandler):
                         continue
                     regions.append({
                         "regionCode": row[0], "parentRegionCode": parent,
-                        "codeSystem": "TKB_REGION10", "level": level_value,
+                        "codeSystem": "MOIS_ADMIN_DONG", "level": level_value,
                         "sidoName": sido, "sigunguName": sigungu, "dongName": dong,
                         "isActive": str(row[5]) == "1",
                     })
@@ -655,32 +773,138 @@ class Handler(BaseHTTPRequestHandler):
                 ])
             match = re.fullmatch(r"/api/v1/dashboard/stores/([^/]+)/coupons", path)
             aggregate = re.fullmatch(r"/api/v1/dashboard/stores/([^/]+)/coupons/aggregate", path)
+            wallet_summary = re.fullmatch(r"/api/v1/dashboard/stores/([^/]+)/wallet", path)
+            wallet_lots = re.fullmatch(r"/api/v1/dashboard/stores/([^/]+)/wallet/lots", path)
+            wallet_ledger = re.fullmatch(r"/api/v1/dashboard/stores/([^/]+)/wallet/ledger", path)
+            business_membership = re.fullmatch(r"/api/v1/dashboard/memberships/business/([^/]+)", path)
+            if wallet_summary or wallet_lots or wallet_ledger:
+                store_public_id = (wallet_summary or wallet_lots or wallet_ledger).group(1)
+                status, _scope_store_ids = _dashboard_read_scope(
+                    self, store_public_id, "wallet:read", "wallet_read_store_public_ids"
+                )
+                if status is not None:
+                    messages = {401: "UNAUTHORIZED", 403: "FORBIDDEN", 404: "NOT_FOUND",
+                                503: "SERVICE_UNAVAILABLE"}
+                    return self._error(status, messages[status], "지갑 조회 권한 또는 내부 매장 범위를 확인해 주세요.")
+                store_exists = query_ro(
+                    "SELECT so.store_public_id FROM store_ownerships AS so "
+                    "JOIN business_accounts AS ba ON ba.business_account_id=so.business_account_id "
+                    "WHERE so.store_public_id=" + _sql_text(store_public_id) + " "
+                    "AND so.status='ACTIVE' AND ba.status='ACTIVE' LIMIT 1;"
+                )
+                if not store_exists:
+                    return self._error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
+                if wallet_summary:
+                    balance = query_ro(
+                        "SELECT COALESCE(SUM(amount_won),0) FROM wallet_deposits "
+                        "WHERE store_public_id=" + _sql_text(store_public_id) + ";"
+                    )
+                    credits = query_ro(
+                        "SELECT COALESCE(SUM(remaining_won),0), COUNT(*), MIN(expires_at) "
+                        "FROM wallet_credit_lots WHERE store_public_id=" + _sql_text(store_public_id) + " "
+                        "AND remaining_won>0 AND expires_at>NOW(6) AND clawback_at IS NULL;"
+                    )[0]
+                    return self._send(200, {
+                        "storePublicId": store_public_id,
+                        "availableBalanceWon": int(balance[0][0]),
+                        "eventCreditSummary": {"availableWon": int(credits[0]),
+                                               "lotCount": int(credits[1]),
+                                               "nextExpiryAt": None if credits[2] == "NULL" else credits[2]},
+                    })
+                if wallet_lots:
+                    rows = query_ro(
+                        "SELECT lot_uuid, amount_won, remaining_won, expires_at, clawback_at, created_at "
+                        "FROM wallet_credit_lots WHERE store_public_id=" + _sql_text(store_public_id) + " "
+                        "ORDER BY expires_at, lot_uuid;"
+                    )
+                    return self._send(200, {"storePublicId": store_public_id, "lots": [{
+                        "lotUUID": row[0], "amountWon": int(row[1]), "remainingWon": int(row[2]),
+                        "expiresAt": row[3], "clawbackAt": None if row[4] == "NULL" else row[4],
+                        "createdAt": row[5],
+                    } for row in rows]})
+                rows = query_ro(
+                    "SELECT entry_public_id, entry_type, amount_won, balance_after_won, coupon_public_id, "
+                    "memo, occurred_at, expires_at, clawback_at FROM wallet_deposits "
+                    "WHERE store_public_id=" + _sql_text(store_public_id) + " "
+                    "ORDER BY occurred_at DESC, entry_public_id DESC;"
+                )
+                return self._send(200, {"storePublicId": store_public_id, "entries": [{
+                    "entryPublicId": row[0], "entryType": row[1], "amountWon": int(row[2]),
+                    "balanceAfterWon": int(row[3]), "couponPublicId": None if row[4] == "NULL" else row[4],
+                    "memo": None if row[5] == "NULL" else row[5], "occurredAt": row[6],
+                    "expiresAt": None if row[7] == "NULL" else row[7],
+                    "clawbackAt": None if row[8] == "NULL" else row[8],
+                } for row in rows]})
+            if business_membership:
+                member_id = business_membership.group(1)
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,35}", member_id):
+                    return self._send(400, {"error": "invalid_request"})
+                if "Authorization" not in self.headers and os.getenv("APP_ENV") == "internal":
+                    try:
+                        allowed_stores = _internal_guest_context(self)["store_public_ids"]
+                    except RuntimeError:
+                        return self._send(503, {"error": "guest_unavailable"})
+                else:
+                    try:
+                        claims = _dashboard_bearer_claims(self.headers, "membership:read")
+                    except RuntimeError:
+                        return self._send(503, {"error": "auth_unavailable"})
+                    except PermissionError:
+                        return self._send(403, {"error": "forbidden"})
+                    except Exception:
+                        return self._send(401, {"error": "unauthorized"})
+                    token_stores = claims.get("store_public_ids")
+                    allowed_stores = claims.get("membership_read_store_public_ids")
+                    if (not isinstance(token_stores, list) or not isinstance(allowed_stores, list)
+                            or not allowed_stores or any(item not in token_stores for item in allowed_stores)):
+                        return self._send(403, {"error": "forbidden"})
+                ids_sql = ",".join(_sql_text(item) for item in allowed_stores)
+                rows = query_ro(
+                    "SELECT JSON_OBJECT('businessAccountId', ba.business_account_id, "
+                    "'signupAt', bm.signup_at, 'promotionDays', bm.promotion_days, "
+                    "'promotionExpiresAt', bm.promotion_expires_at, 'updatedAt', bm.updated_at) "
+                    "FROM business_accounts AS ba LEFT JOIN business_memberships AS bm "
+                    "ON bm.business_account_id=ba.business_account_id "
+                    "WHERE ba.business_account_id=" + _sql_text(member_id) + " AND EXISTS ("
+                    "SELECT 1 FROM store_ownerships AS so WHERE so.business_account_id=ba.business_account_id "
+                    "AND so.status='ACTIVE' AND so.store_public_id IN (" + ids_sql + ")) LIMIT 1;"
+                )
+                if not rows:
+                    return self._send(404, {"error": "not_found"})
+                return self._send(200, {"membership": json.loads(rows[0][0])})
             if aggregate:
-                try:
-                    allowed_stores = dashboard_actor(self.headers)
-                except RuntimeError:
-                    return self._error(503, "SERVICE_UNAVAILABLE", "인증 서비스를 사용할 수 없습니다.")
-                except Exception:
-                    return self._error(401, "UNAUTHORIZED", "인증이 필요합니다.")
+                internal_store_ids = None
+                if "Authorization" not in self.headers and os.getenv("APP_ENV") == "internal":
+                    try:
+                        internal_store_ids = _internal_guest_context(self)["store_public_ids"]
+                        allowed_stores = set(internal_store_ids)
+                    except RuntimeError:
+                        return self._send(503, {"error": "guest_unavailable"})
+                else:
+                    try:
+                        allowed_stores = dashboard_actor(self.headers)
+                    except RuntimeError:
+                        return self._error(503, "SERVICE_UNAVAILABLE", "인증 서비스를 사용할 수 없습니다.")
+                    except Exception:
+                        return self._error(401, "UNAUTHORIZED", "인증이 필요합니다.")
                 store_public_id = aggregate.group(1)
                 if store_public_id not in allowed_stores:
                     return self._error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
                 owner_rows = query_ro(
-                    "SELECT so.merchant_ref FROM store_ownerships so "
+                    "SELECT so.store_public_id FROM store_ownerships so "
                     "JOIN business_accounts ba ON ba.business_account_id=so.business_account_id "
                     "WHERE so.store_public_id=" + _sql_text(store_public_id) + " "
                     "AND so.status='ACTIVE' AND ba.status='ACTIVE' LIMIT 1;"
                 )
                 if not owner_rows:
                     return self._error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
-                merchant_ref = owner_rows[0][0]
                 rows = query_ro(
                     "SELECT JSON_OBJECT('couponPublicId', c.coupon_public_id, 'title', c.title, "
                     "'status', LOWER(c.status), 'claimsCount', CAST(COUNT(cc.id) AS UNSIGNED), "
                     "'redeemedCount', CAST(COALESCE(SUM(CASE WHEN LOWER(cc.status)='redeemed' THEN 1 ELSE 0 END), 0) AS UNSIGNED), "
                     "'aggregatedAt', DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ')) "
                     "FROM coupons c LEFT JOIN coupon_claims cc ON cc.coupon_id=c.id "
-                    "WHERE c.merchant_ref=" + _sql_text(merchant_ref) + " "
+                    "WHERE c.store_public_id=" + _sql_text(store_public_id) + " "
                     "GROUP BY c.id, c.coupon_public_id, c.title, c.status ORDER BY c.created_at DESC;"
                 )
                 return self._send(200, {"coupons": [json.loads(row[0]) for row in rows]})
@@ -694,7 +918,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(401, "UNAUTHORIZED", "인증이 필요합니다.")
             store_public_id = match.group(1)
             owner_rows = query_ro(
-                "SELECT so.merchant_ref FROM store_ownerships AS so "
+                "SELECT so.store_public_id FROM store_ownerships AS so "
                 "JOIN business_accounts AS ba ON ba.business_account_id = so.business_account_id "
                 "WHERE so.business_account_id = " + _sql_text(account_id) + " "
                 "AND so.store_public_id = " + _sql_text(store_public_id) + " "
@@ -702,14 +926,14 @@ class Handler(BaseHTTPRequestHandler):
             )
             if not owner_rows:
                 return self._error(404, "NOT_FOUND", "매장을 찾을 수 없습니다.")
-            merchant_ref = owner_rows[0][0]
             rows = query_ro(
                 "SELECT JSON_OBJECT("
                 "'couponPublicId', coupon_public_id, 'storePublicId', " + _sql_text(store_public_id) + ", "
                 "'title', title, 'status', status, 'discountType', discount_type, "
                 "'discountValue', discount_value, 'expiresAt', expires_at, "
                 "'issuedCount', issued_count, 'claimedCount', claimed_count, 'rulesJson', JSON_EXTRACT(rules_json, '$')) "
-                "FROM coupons WHERE merchant_ref = " + _sql_text(merchant_ref) + " "
+                # Equality on the nullable store key intentionally excludes legacy NULL-store coupons.
+                "FROM coupons WHERE store_public_id = " + _sql_text(store_public_id) + " "
                 "ORDER BY created_at DESC;"
             )
             coupons = [json.loads(row[0]) for row in rows]

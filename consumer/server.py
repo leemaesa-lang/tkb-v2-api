@@ -13,6 +13,52 @@ STAGING_GUEST_TTL_SECONDS = 900
 STAGING_GUEST_ALLOWED_NETWORK = ipaddress.ip_network("182.209.186.56/32")
 
 
+class InternalGuestUnavailable(RuntimeError):
+    pass
+
+
+def _internal_guest_context(handler, role):
+    """Resolve an internal-only server-owned identity; missing config fails closed."""
+    try:
+        if os.getenv("APP_ENV") != "internal" or os.getenv("INTERNAL_GUEST_ENABLED", "").lower() != "true":
+            raise ValueError
+        database = os.getenv("DB_NAME", "")
+        allowed_databases = [item.strip() for item in os.getenv("INTERNAL_GUEST_ALLOWED_DB_NAMES", "").split(",")]
+        if (not database or not allowed_databases or any(not item for item in allowed_databases)
+                or database not in allowed_databases
+                or any(not re.fullmatch(r"[A-Za-z0-9_]+", item) for item in allowed_databases)):
+            raise ValueError
+        peer = ipaddress.ip_address(getattr(handler, "client_address", ("", 0))[0])
+        if not peer.is_loopback:
+            raise ValueError
+        raw_stores = os.getenv("INTERNAL_GUEST_STORE_PUBLIC_IDS", "")
+        stores = [item.strip() for item in raw_stores.split(",")]
+        if (not raw_stores.strip() or len(stores) > 100 or any(
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", item) for item in stores
+        ) or len(set(stores)) != len(stores)):
+            raise ValueError
+        context = {"store_public_ids": stores}
+        if role == "consumer":
+            ref = os.getenv("INTERNAL_GUEST_CONSUMER_REF", "").strip()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", ref):
+                raise ValueError
+            context["consumer_ref"] = ref
+        else:
+            raise ValueError
+        return context
+    except (ValueError, TypeError, KeyError):
+        raise InternalGuestUnavailable("internal guest unavailable") from None
+
+
+def _request_actor(handler):
+    # Only a genuinely absent Authorization header can select internal context.
+    if "Authorization" not in handler.headers and os.getenv("APP_ENV") == "internal":
+        context = _internal_guest_context(handler, "consumer")
+        handler._internal_guest_store_public_ids = context["store_public_ids"]
+        return context["consumer_ref"]
+    return actor(handler)
+
+
 def _staging_guest_request_allowed(handler):
     if (os.getenv("APP_ENV") != "staging"
             or os.getenv("DB_NAME") != "tkb_v2_staging"
@@ -138,7 +184,8 @@ def public_coupon_dto(row):
         "address": row.get("address"), "category_id": category_id, "sub_category": sub_category,
         "categoryCode": row.get("category_code"),
         "subcategoryCode": row.get("subcategory_code"),
-        "targetRegionCodes": region_codes,
+        "targetRegionCodes": region_codes if row.get("target_region_code_system") == "MOIS_ADMIN_DONG" else None,
+        "targetRegionCodeSystem": row.get("target_region_code_system"),
     }
 
 
@@ -149,7 +196,7 @@ def _region_catalogue_dto(row):
     return {
         "regionCode": row["region_code"],
         "parentRegionCode": row.get("parent_region_code"),
-        "codeSystem": "TKB_REGION10",
+        "codeSystem": "MOIS_ADMIN_DONG",
         "level": 3 if dong.strip() else (2 if sigungu.strip() else 1),
         "sidoName": sido,
         "sigunguName": sigungu,
@@ -186,6 +233,34 @@ def _active_categories(cursor):
     } for row in categories]}
 
 
+def _region_code_mappings(cursor, source_system):
+    cursor.execute(
+        "SELECT mapping.source_code, mapping.region_code, mapping.valid_from, mapping.valid_to, "
+        "mapping.source_revision FROM region_code_mappings AS mapping "
+        "JOIN region_master AS destination ON destination.region_code=mapping.region_code "
+        "AND destination.code_system='MOIS_ADMIN_DONG' AND destination.is_active=1 "
+        "WHERE mapping.source_system=%s AND mapping.is_verified=1 "
+        "AND mapping.source_revision IS NOT NULL AND mapping.source_revision<>'' "
+        "AND mapping.valid_from<=CURRENT_TIMESTAMP(6) "
+        "AND (mapping.valid_to IS NULL OR mapping.valid_to>CURRENT_TIMESTAMP(6)) "
+        "ORDER BY mapping.source_code, mapping.valid_from DESC, mapping.region_code",
+        (source_system,),
+    )
+    mappings = []
+    for row in cursor.fetchall():
+        source_code, region_code, valid_from, valid_to, source_revision = row
+        if not isinstance(source_code, str) or not source_code or not re.fullmatch(r"[0-9]{10}", region_code):
+            continue
+        mappings.append({
+            "sourceSystem": source_system, "sourceCode": source_code,
+            "regionCode": region_code,
+            "validFrom": valid_from.isoformat(timespec="microseconds") + ("Z" if valid_from.tzinfo is None else ""),
+            "validTo": (valid_to.isoformat(timespec="microseconds") + ("Z" if valid_to.tzinfo is None else "")) if valid_to else None,
+            "sourceRevision": source_revision, "isVerified": True,
+        })
+    return {"mappings": mappings}
+
+
 def _search_addresses(handler, raw_query):
     params = parse_qs(raw_query, keep_blank_values=True)
     allowed = {"keyword", "page", "pageSize"}
@@ -210,7 +285,7 @@ def _search_addresses(handler, raw_query):
 
     api_key = os.environ.get("JUSO_API_KEY")
     if not api_key:
-        return handler.send_json(503, {"error": "service_unavailable"})
+        return handler.send_json(503, {"error": {"code": "ADDRESS_PROVIDER_NOT_CONFIGURED", "message": "주소 검색 서비스 설정이 없습니다."}})
     request_url = "https://business.juso.go.kr/addrlink/addrLinkApi.do?" + urlencode({
         "confmKey": api_key, "currentPage": page, "countPerPage": page_size,
         "keyword": keyword, "resultType": "json",
@@ -380,7 +455,7 @@ class Handler(BaseHTTPRequestHandler):
                 cur = conn.cursor(dictionary=True)
                 cur.execute(
                     "SELECT region_code, parent_region_code, sido_name, sigungu_name, dong_name, is_active "
-                    "FROM region_master WHERE is_active=1 AND CHAR_LENGTH(region_code)=10 "
+                    "FROM region_master WHERE code_system='MOIS_ADMIN_DONG' AND is_active=1 AND CHAR_LENGTH(region_code)=10 "
                     "AND BINARY region_code REGEXP BINARY '^[0-9]{10}$' "
                     "ORDER BY region_code"
                 )
@@ -417,6 +492,25 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 if conn:
                     conn.close()
+        if path == "/api/v1/region-code-mappings":
+            params = parse_qs(parsed_url.query, keep_blank_values=True)
+            if set(params) != {"sourceSystem"} or len(params.get("sourceSystem", [])) != 1 or params["sourceSystem"][0] != "JUSO_ADM_CD":
+                return self.send_json(400, {"error": "invalid_request"})
+            conn = None
+            try:
+                conn = db()
+                cur = conn.cursor()
+                payload = _region_code_mappings(cur, "JUSO_ADM_CD")
+                cur.close()
+                conn.commit()
+                return self.send_json(200, payload)
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.send_json(503, {"error": "service_unavailable"})
+            finally:
+                if conn:
+                    conn.close()
         detail = re.fullmatch(r"/api/public/coupons/([^/]+)", path)
         if path == "/api/public/coupons" or detail:
             region_codes = None
@@ -437,6 +531,7 @@ class Handler(BaseHTTPRequestHandler):
                 projection = (
                     "SELECT c.coupon_public_id, c.title, c.status, c.discount_type, c.discount_value, "
                     "c.expires_at, c.issued_count, c.claimed_count, c.rules_json, c.target_region_codes, "
+                    "c.target_region_code_system, "
                     "c.category_code, c.subcategory_code, "
                     "so.store_name AS store_name, "
                     "NULLIF(TRIM(CONCAT_WS(' ', NULLIF(TRIM(so.road_address), ''), "
@@ -455,7 +550,7 @@ class Handler(BaseHTTPRequestHandler):
                     cur.execute(projection + " ORDER BY c.created_at DESC")
                 else:
                     region_predicate = " OR ".join(
-                        "JSON_CONTAINS(c.target_region_codes, JSON_QUOTE(%s), '$')"
+                        "(c.target_region_code_system='MOIS_ADMIN_DONG' AND JSON_CONTAINS(c.target_region_codes, JSON_QUOTE(%s), '$'))"
                         for _ in region_codes
                     )
                     cur.execute(
@@ -467,7 +562,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 conn.rollback(); self.send_json(500, {"error": "internal_error"})
             finally: conn.close()
-        try: consumer_ref = actor(self)
+        try: consumer_ref = _request_actor(self)
+        except InternalGuestUnavailable: return self.send_json(503, {"error": "guest_unavailable"})
         except Exception: return self.send_json(401, {"error": "unauthorized"})
         if path == "/api/v1/membership":
             conn = None; cur = None
@@ -511,7 +607,16 @@ class Handler(BaseHTTPRequestHandler):
         try:
             cur = conn.cursor(dictionary=True)
             guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
-            if guest_store_id:
+            internal_store_ids = getattr(self, "_internal_guest_store_public_ids", None)
+            if internal_store_ids:
+                placeholders = ",".join(["%s"] * len(internal_store_ids))
+                cur.execute(
+                    "SELECT id, coupon_public_id, title, status, created_at FROM coupons "
+                    "WHERE status='published' AND store_public_id IN (" + placeholders + ") "
+                    "ORDER BY created_at DESC",
+                    tuple(internal_store_ids),
+                )
+            elif guest_store_id:
                 cur.execute(
                     "SELECT id, coupon_public_id, title, status, created_at FROM coupons "
                     "WHERE status='published' AND store_public_id=%s ORDER BY created_at DESC",
@@ -570,7 +675,8 @@ class Handler(BaseHTTPRequestHandler):
             if peer not in {"127.0.0.1", "::1"} or forwarded_proto != "https":
                 return self.send_json(403, {"error": "secure_transport_required"})
             return self.login()
-        try: consumer_ref = actor(self)
+        try: consumer_ref = _request_actor(self)
+        except InternalGuestUnavailable: return self.send_json(503, {"error": "guest_unavailable"})
         except Exception: return self.send_json(401, {"error": "unauthorized"})
         path = urlparse(self.path).path
         m = re.fullmatch(r"/api/v1/coupons/([^/]+)/claims", path)
@@ -589,7 +695,15 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(idempotency_key, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", idempotency_key):
                     conn.rollback(); return self.send_json(400, {"error": "idempotency_key_required"})
                 guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
-                if guest_store_id:
+                internal_store_ids = getattr(self, "_internal_guest_store_public_ids", None)
+                if internal_store_ids:
+                    placeholders = ",".join(["%s"] * len(internal_store_ids))
+                    cur.execute(
+                        "SELECT id, coupon_public_id FROM coupons "
+                        "WHERE coupon_public_id=%s AND status='published' AND store_public_id IN (" + placeholders + ") FOR UPDATE",
+                        (coupon_public_id, *internal_store_ids),
+                    )
+                elif guest_store_id:
                     cur.execute(
                         "SELECT id, coupon_public_id FROM coupons "
                         "WHERE coupon_public_id=%s AND status='published' AND store_public_id=%s FOR UPDATE",
@@ -679,12 +793,22 @@ class Handler(BaseHTTPRequestHandler):
             if cancel:
                 claim_identifier = cancel.group(1)
                 guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
+                internal_store_ids = getattr(self, "_internal_guest_store_public_ids", None)
                 id_column, id_value = (
                     ("cc.id", claim_identifier)
                     if re.fullmatch(r"\d+", claim_identifier)
                     else ("cc.claim_public_id", claim_identifier.lower())
                 )
-                if guest_store_id:
+                if internal_store_ids:
+                    placeholders = ",".join(["%s"] * len(internal_store_ids))
+                    cur.execute(
+                        "SELECT cc.id, cc.coupon_id FROM coupon_claims cc "
+                        "JOIN coupons c ON c.id=cc.coupon_id "
+                        f"WHERE {id_column}=%s AND cc.consumer_ref=%s AND cc.status='claimed' "
+                        "AND c.store_public_id IN (" + placeholders + ") FOR UPDATE",
+                        (id_value, consumer_ref, *internal_store_ids),
+                    )
+                elif guest_store_id:
                     cur.execute(
                         "SELECT cc.id, cc.coupon_id FROM coupon_claims cc "
                         "JOIN coupons c ON c.id=cc.coupon_id "

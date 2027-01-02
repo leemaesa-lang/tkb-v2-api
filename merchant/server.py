@@ -82,6 +82,42 @@ STAGING_GUEST_TTL_SECONDS = 900
 STAGING_GUEST_ALLOWED_NETWORK = ipaddress.ip_network("182.209.186.56/32")
 
 
+class InternalGuestUnavailable(RuntimeError):
+    pass
+
+
+def _internal_guest_context(handler, role):
+    """Return configured internal identity only when every server-side guard passes."""
+    try:
+        if os.getenv("APP_ENV") != "internal" or os.getenv("INTERNAL_GUEST_ENABLED", "").lower() != "true":
+            raise ValueError
+        database = CFG.get("DB_NAME", "")
+        if os.getenv("DB_NAME") and os.getenv("DB_NAME") != database:
+            raise ValueError
+        allowed_databases = [item.strip() for item in os.getenv("INTERNAL_GUEST_ALLOWED_DB_NAMES", "").split(",")]
+        if (not database or not allowed_databases or any(not item for item in allowed_databases)
+                or database not in allowed_databases
+                or any(not re.fullmatch(r"[A-Za-z0-9_]+", item) for item in allowed_databases)):
+            raise ValueError
+        peer = ipaddress.ip_address(getattr(handler, "client_address", ("", 0))[0])
+        if not peer.is_loopback:
+            raise ValueError
+        raw_stores = os.getenv("INTERNAL_GUEST_STORE_PUBLIC_IDS", "")
+        stores = [item.strip() for item in raw_stores.split(",")]
+        if (not raw_stores.strip() or len(stores) > 100 or any(
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", item) for item in stores
+        ) or len(set(stores)) != len(stores)):
+            raise ValueError
+        if role != "business":
+            raise ValueError
+        account_id = os.getenv("INTERNAL_GUEST_BUSINESS_ACCOUNT_ID", "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,35}", account_id):
+            raise ValueError
+        return {"business_account_id": account_id, "store_public_ids": stores}
+    except (ValueError, TypeError, KeyError):
+        raise InternalGuestUnavailable("internal guest unavailable") from None
+
+
 def _staging_guest_request_allowed(handler):
     if (os.getenv("APP_ENV", CFG.get("APP_ENV", "")) != "staging"
             or CFG.get("DB_NAME") != "tkb_v2_staging"
@@ -289,7 +325,7 @@ def _region_catalogue_dto(row):
     return {
         "regionCode": row["region_code"],
         "parentRegionCode": row.get("parent_region_code"),
-        "codeSystem": "TKB_REGION10",
+        "codeSystem": "MOIS_ADMIN_DONG",
         "level": 3 if dong.strip() else (2 if sigungu.strip() else 1),
         "sidoName": sido,
         "sigunguName": sigungu,
@@ -359,7 +395,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def _actor(self):
         try:
+            if "Authorization" not in self.headers and os.getenv("APP_ENV") == "internal":
+                context = _internal_guest_context(self, "business")
+                self._internal_guest_store_public_ids = context["store_public_ids"]
+                return context["business_account_id"]
             return actor(self)
+        except InternalGuestUnavailable:
+            self.error(503, "GUEST_UNAVAILABLE", "내부 게스트 기능을 사용할 수 없습니다.")
         except RuntimeError:
             self.error(503, "SERVICE_UNAVAILABLE", "인증 서비스를 사용할 수 없습니다.")
         except Exception:
@@ -519,7 +561,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def _owned_store(self, cursor, account_id, store_public_id, *, lock=False):
         guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
-        if guest_store_id and store_public_id != guest_store_id:
+        if guest_store_id and account_id != STAGING_GUEST_BUSINESS_ACCOUNT_ID:
+            return None
+        internal_store_ids = getattr(self, "_internal_guest_store_public_ids", None)
+        if internal_store_ids is not None and store_public_id not in internal_store_ids:
             return None
         suffix = " FOR UPDATE" if lock else ""
         cursor.execute(
@@ -528,7 +573,8 @@ class Handler(BaseHTTPRequestHandler):
             "so.administrative_district, so.administrative_code, so.latitude, so.longitude, "
             "so.location_confirmed, so.extra_address, so.business_type, so.business_kind, "
             "so.representative, so.business_number, so.referrer_number, so.owner_phone, so.photo_count, "
-            "so.operating, so.coupon_publish_on, so.coupon_exposure_on "
+            "so.operating, so.coupon_publish_on, so.coupon_exposure_on, "
+            "so.region_code, so.category_code, so.subcategory_code "
             "FROM store_ownerships AS so "
             "JOIN business_accounts AS ba ON ba.business_account_id = so.business_account_id "
             "WHERE so.business_account_id = %s AND so.store_public_id = %s "
@@ -565,6 +611,8 @@ class Handler(BaseHTTPRequestHandler):
             "photoCount": int(row.get("photo_count") or 0), "operating": bool(row.get("operating")),
             "couponPublishOn": bool(row.get("coupon_publish_on")),
             "couponExposureOn": bool(row.get("coupon_exposure_on")), "certStatus": "UNVERIFIED",
+            "regionCode": row.get("region_code"), "categoryCode": row.get("category_code"),
+            "subcategoryCode": row.get("subcategory_code"),
         }
 
     def _update_store_profile(self, conn, cursor, store, store_public_id, body):
@@ -639,7 +687,8 @@ class Handler(BaseHTTPRequestHandler):
             "so.administrative_district, so.administrative_code, so.latitude, so.longitude, "
             "so.location_confirmed, so.extra_address, so.business_type, so.business_kind, "
             "so.representative, so.business_number, so.referrer_number, so.owner_phone, so.photo_count, "
-            "so.operating, so.coupon_publish_on, so.coupon_exposure_on "
+            "so.operating, so.coupon_publish_on, so.coupon_exposure_on, "
+            "so.region_code, so.category_code, so.subcategory_code "
             "FROM store_ownerships so WHERE so.store_public_id = %s AND so.business_account_id = %s "
             "AND so.status = 'ACTIVE' FOR UPDATE",
             (store_public_id, store["business_account_id"]),
@@ -669,7 +718,8 @@ class Handler(BaseHTTPRequestHandler):
             "issuedCount": row["issued_count"],
             "claimedCount": row["claimed_count"],
             "rulesJson": rules_json,
-            "targetRegionCodes": target_region_codes,
+            "targetRegionCodes": target_region_codes if row.get("target_region_code_system") == "MOIS_ADMIN_DONG" else None,
+            "targetRegionCodeSystem": row.get("target_region_code_system"),
             "categoryCode": row.get("category_code"),
             "subcategoryCode": row.get("subcategory_code"),
         }
@@ -767,10 +817,12 @@ class Handler(BaseHTTPRequestHandler):
                     cursor.execute(
                         "SELECT mapping.source_code, mapping.region_code FROM region_code_mappings AS mapping "
                         "JOIN region_master AS destination ON destination.region_code=mapping.region_code "
-                        "AND destination.is_active=1 AND CHAR_LENGTH(destination.region_code)=10 "
+                        "AND destination.code_system='MOIS_ADMIN_DONG' AND destination.is_active=1 "
+                        "AND CHAR_LENGTH(destination.region_code)=10 "
                         "AND BINARY destination.region_code REGEXP BINARY '^[0-9]{10}$' "
                         "WHERE mapping.source_system=%s AND mapping.source_code IN (" + placeholders + ") "
-                        "AND mapping.is_verified=1 AND mapping.valid_from<=CURRENT_TIMESTAMP(6) "
+                        "AND mapping.is_verified=1 AND mapping.source_revision IS NOT NULL "
+                        "AND mapping.source_revision<>'' AND mapping.valid_from<=CURRENT_TIMESTAMP(6) "
                         "AND (mapping.valid_to IS NULL OR mapping.valid_to>CURRENT_TIMESTAMP(6)) "
                         "ORDER BY mapping.source_code, mapping.valid_from DESC",
                         ("JUSO_ADM_CD", *adm_codes),
@@ -837,7 +889,8 @@ class Handler(BaseHTTPRequestHandler):
                 cursor = conn.cursor(dictionary=True)
                 cursor.execute(
                     "SELECT region_code, parent_region_code, sido_name, sigungu_name, dong_name, is_active "
-                    "FROM region_master WHERE is_active=1 AND CHAR_LENGTH(region_code)=10 "
+                    "FROM region_master WHERE code_system='MOIS_ADMIN_DONG' AND is_active=1 "
+                    "AND CHAR_LENGTH(region_code)=10 "
                     "AND BINARY region_code REGEXP BINARY '^[0-9]{10}$' "
                     "ORDER BY region_code"
                 )
@@ -855,6 +908,47 @@ class Handler(BaseHTTPRequestHandler):
                 if conn:
                     conn.rollback()
                 return self.error(503, "SERVICE_UNAVAILABLE", "지역 정보를 불러올 수 없습니다.")
+            finally:
+                if conn:
+                    conn.close()
+        if path == "/api/v1/region-code-mappings":
+            params = parse_qs(parsed_url.query, keep_blank_values=True)
+            if (set(params) != {"sourceSystem"} or len(params.get("sourceSystem", [])) != 1
+                    or params["sourceSystem"][0] != "JUSO_ADM_CD"):
+                return self.error(400, "INVALID_REQUEST", "지역 매핑 조회 조건을 확인해 주세요.")
+            conn = None
+            try:
+                conn = db()
+                cursor = conn.cursor(dictionary=True)
+                cursor.execute(
+                    "SELECT mapping.source_code, mapping.region_code, mapping.valid_from, "
+                    "mapping.valid_to, mapping.source_revision "
+                    "FROM region_code_mappings AS mapping "
+                    "JOIN region_master AS destination ON destination.region_code=mapping.region_code "
+                    "AND destination.code_system='MOIS_ADMIN_DONG' AND destination.is_active=1 "
+                    "WHERE mapping.source_system=%s AND mapping.is_verified=1 "
+                    "AND mapping.source_revision IS NOT NULL AND mapping.source_revision<>'' "
+                    "AND mapping.valid_from<=CURRENT_TIMESTAMP(6) "
+                    "AND (mapping.valid_to IS NULL OR mapping.valid_to>CURRENT_TIMESTAMP(6)) "
+                    "ORDER BY mapping.source_code, mapping.valid_from DESC, mapping.region_code",
+                    ("JUSO_ADM_CD",),
+                )
+                mappings = [{
+                    "sourceSystem": "JUSO_ADM_CD", "sourceCode": row["source_code"],
+                    "regionCode": row["region_code"], "validFrom": _date_value(row["valid_from"]),
+                    "validTo": _date_value(row["valid_to"]), "sourceRevision": row["source_revision"],
+                    "isVerified": True,
+                } for row in cursor.fetchall()
+                    if isinstance(row.get("source_code"), str) and row.get("source_code")
+                    and isinstance(row.get("region_code"), str)
+                    and re.fullmatch(r"[0-9]{10}", row["region_code"])]
+                cursor.close()
+                conn.commit()
+                return self.send_json(200, {"mappings": mappings})
+            except Exception:
+                if conn:
+                    conn.rollback()
+                return self.error(503, "SERVICE_UNAVAILABLE", "지역 매핑 정보를 불러올 수 없습니다.")
             finally:
                 if conn:
                     conn.close()
@@ -981,18 +1075,32 @@ class Handler(BaseHTTPRequestHandler):
                 conn = db()
                 cursor = conn.cursor(dictionary=True)
                 guest_store_id = getattr(self, "_staging_guest_store_public_id", None)
-                if guest_store_id:
+                internal_store_ids = getattr(self, "_internal_guest_store_public_ids", None)
+                if internal_store_ids:
+                    placeholders = ",".join(["%s"] * len(internal_store_ids))
                     cursor.execute(
-                        "SELECT so.store_public_id, so.store_name, so.industry, so.phone, so.status "
+                        "SELECT so.store_public_id, so.store_name, so.industry, so.phone, so.status, "
+                        "so.region_code, so.category_code, so.subcategory_code "
                         "FROM store_ownerships AS so "
                         "JOIN business_accounts AS ba ON ba.business_account_id = so.business_account_id "
-                        "WHERE so.business_account_id = %s AND so.store_public_id = %s "
+                        "WHERE so.business_account_id = %s AND so.store_public_id IN (" + placeholders + ") "
                         "AND so.status = 'ACTIVE' AND ba.status = 'ACTIVE' ORDER BY store_public_id",
-                        (account_id, guest_store_id),
+                        (account_id, *internal_store_ids),
+                    )
+                elif guest_store_id:
+                    cursor.execute(
+                        "SELECT so.store_public_id, so.store_name, so.industry, so.phone, so.status, "
+                        "so.region_code, so.category_code, so.subcategory_code "
+                        "FROM store_ownerships AS so "
+                        "JOIN business_accounts AS ba ON ba.business_account_id = so.business_account_id "
+                        "WHERE so.business_account_id = %s "
+                        "AND so.status = 'ACTIVE' AND ba.status = 'ACTIVE' ORDER BY store_public_id",
+                        (account_id,),
                     )
                 else:
                     cursor.execute(
-                        "SELECT so.store_public_id, so.store_name, so.industry, so.phone, so.status "
+                        "SELECT so.store_public_id, so.store_name, so.industry, so.phone, so.status, "
+                        "so.region_code, so.category_code, so.subcategory_code "
                         "FROM store_ownerships AS so "
                         "JOIN business_accounts AS ba ON ba.business_account_id = so.business_account_id "
                         "WHERE so.business_account_id = %s AND so.status = 'ACTIVE' AND ba.status = 'ACTIVE' "
@@ -1004,7 +1112,9 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 return self.send_json(200, [
                     {"storePublicId": r["store_public_id"], "name": r["store_name"],
-                     "industry": r["industry"], "phone": r["phone"], "status": r["status"]}
+                     "industry": r["industry"], "phone": r["phone"], "status": r["status"],
+                     "regionCode": r["region_code"], "categoryCode": r["category_code"],
+                     "subcategoryCode": r["subcategory_code"]}
                     for r in rows
                 ])
             except Exception:
@@ -1069,7 +1179,8 @@ class Handler(BaseHTTPRequestHandler):
             elif resource == "coupons":
                 cursor.execute(
                     "SELECT coupon_public_id, title, status, discount_type, discount_value, expires_at, "
-                    "issued_count, claimed_count, rules_json, target_region_codes, category_code, subcategory_code "
+                    "issued_count, claimed_count, rules_json, target_region_codes, target_region_code_system, "
+                    "category_code, subcategory_code "
                     "FROM coupons WHERE store_public_id = %s ORDER BY created_at DESC",
                     (store_public_id,),
                 )
@@ -1154,6 +1265,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/api/v1/business/auth/register":
+            return self._business_account_registration()
         if path == STAGING_GUEST_PATH:
             if not _staging_guest_request_allowed(self):
                 return self.error(403, "GUEST_UNAVAILABLE", "스테이징 게스트 기능을 사용할 수 없습니다.")
@@ -1188,6 +1301,14 @@ class Handler(BaseHTTPRequestHandler):
             "/api/v1/business/auth/logout", "/api/v1/business/account/withdraw",
         }:
             return self._auth_or_account_post(path)
+        if path == "/api/v1/business/stores":
+            account_id = self._actor()
+            if account_id is None:
+                return
+            body = self._body()
+            if body is None:
+                return
+            return self._create_store(account_id, body)
         event_grant_match = re.fullmatch(
             r"/api/v1/dashboard/stores/([^/]+)/wallet/event-credits", path
         )
@@ -1339,6 +1460,359 @@ class Handler(BaseHTTPRequestHandler):
             if conn:
                 conn.rollback()
             return self.error(503, "SERVICE_UNAVAILABLE", "요청을 처리할 수 없습니다.")
+        finally:
+            if conn:
+                conn.close()
+
+    def _business_registration_context(self):
+        """Allow anonymous registration only on an explicitly isolated internal/staging runtime."""
+        if "Authorization" in self.headers:
+            self.error(401, "UNAUTHORIZED", "인증이 필요합니다.")
+            return None
+        environment = os.getenv("APP_ENV", CFG.get("APP_ENV", ""))
+        if environment == "internal":
+            if os.getenv("INTERNAL_BUSINESS_REGISTRATION_ENABLED", "").lower() != "true":
+                self.error(404, "NOT_FOUND", "요청한 경로를 찾을 수 없습니다.")
+                return None
+            try:
+                context = _internal_guest_context(self, "business")
+            except InternalGuestUnavailable:
+                self.error(503, "REGISTRATION_UNAVAILABLE", "내부 등록 기능을 사용할 수 없습니다.")
+                return None
+            return context["business_account_id"], set(context["store_public_ids"])
+        if environment == "staging":
+            if os.getenv("STAGING_BUSINESS_REGISTRATION_ENABLED", "").lower() != "true":
+                self.error(404, "NOT_FOUND", "요청한 경로를 찾을 수 없습니다.")
+                return None
+            if not _staging_guest_request_allowed(self):
+                self.error(403, "REGISTRATION_UNAVAILABLE", "스테이징 등록 기능을 사용할 수 없습니다.")
+                return None
+            return STAGING_GUEST_BUSINESS_ACCOUNT_ID, {STAGING_GUEST_STORE_PUBLIC_ID}
+        self.error(404, "NOT_FOUND", "요청한 경로를 찾을 수 없습니다.")
+        return None
+
+    def _business_account_registration(self):
+        if self._business_registration_context() is None:
+            return
+        body = self._body()
+        if body is None:
+            return
+        if set(body) != {"email", "password"}:
+            return self.error(400, "INVALID_REQUEST", "이메일과 비밀번호를 확인해 주세요.")
+        email, password = body.get("email"), body.get("password")
+        if (not isinstance(email, str) or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email.strip())
+                or len(email.strip()) > 254 or not isinstance(password, str)
+                or not password or len(password) > 1024):
+            return self.error(400, "INVALID_REQUEST", "이메일과 비밀번호를 확인해 주세요.")
+        iterations, salt = 310000, os.urandom(16)
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+        password_hash = "pbkdf2_sha256${}${}${}".format(
+            iterations, base64.b64encode(salt).decode("ascii"), base64.b64encode(digest).decode("ascii")
+        )
+        account_id = str(uuid.uuid4())
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute("INSERT INTO business_accounts (business_account_id, email, password_hash, status) "
+                           "VALUES (%s, %s, %s, 'ACTIVE')", (account_id, email.strip(), password_hash))
+            conn.commit()
+            return self.send_json(201, {"businessAccountId": account_id, "status": "ACTIVE"})
+        except mysql.connector.IntegrityError:
+            if conn:
+                conn.rollback()
+            return self.error(409, "CONFLICT", "이메일이 이미 등록되어 있습니다.")
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.error(503, "SERVICE_UNAVAILABLE", "사업자 가입을 완료할 수 없습니다.")
+        finally:
+            if conn:
+                conn.close()
+
+    def _create_store(self, account_id, body):
+        fields = {
+            "name", "businessNumber", "representative", "industry", "phone", "ownerPhone",
+            "businessType", "businessKind", "roadAddress", "detailAddress", "postalCode",
+            "province", "district", "administrativeDistrict", "administrativeCode", "extraAddress",
+            "latitude", "longitude", "locationConfirmed", "regionCode", "categoryCode", "subcategoryCode",
+        }
+        required = {"name", "businessNumber", "phone", "regionCode", "categoryCode", "subcategoryCode"}
+        if set(body) - fields or required - set(body):
+            return self.error(400, "INVALID_REQUEST", "매장 정보를 확인해 주세요.")
+
+        def text_value(key, limit, *, required_value=False):
+            value = body.get(key)
+            if value is None and not required_value:
+                return None
+            if not isinstance(value, str) or len(value.strip()) > limit:
+                raise ValueError("invalid store text")
+            normalized = value.strip()
+            if required_value and not normalized:
+                raise ValueError("missing store text")
+            return normalized or None
+
+        try:
+            store_name = text_value("name", 191, required_value=True)
+            business_number = text_value("businessNumber", 20, required_value=True)
+            phone = text_value("phone", 32, required_value=True)
+            if not re.fullmatch(r"(?:[0-9]{10}|[0-9]{3}-[0-9]{2}-[0-9]{5})", business_number):
+                raise ValueError("invalid business number")
+            region_code = body.get("regionCode")
+            category_code = text_value("categoryCode", 64, required_value=True)
+            subcategory_code = text_value("subcategoryCode", 64, required_value=True)
+            if not isinstance(region_code, str) or not re.fullmatch(r"[0-9]{10}", region_code):
+                raise ValueError("invalid canonical region")
+            administrative_code = text_value("administrativeCode", 10)
+            if administrative_code is not None and not re.fullmatch(r"[0-9]{10}", administrative_code):
+                raise ValueError("invalid legacy administrative code")
+            latitude, longitude = body.get("latitude"), body.get("longitude")
+            for value in (latitude, longitude):
+                if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))):
+                    raise ValueError("invalid coordinate")
+            if latitude is not None and not -90 <= latitude <= 90:
+                raise ValueError("invalid latitude")
+            if longitude is not None and not -180 <= longitude <= 180:
+                raise ValueError("invalid longitude")
+            location_confirmed = body.get("locationConfirmed", False)
+            if not isinstance(location_confirmed, bool) or (location_confirmed and (latitude is None or longitude is None)):
+                raise ValueError("invalid location confirmation")
+            text_fields = {
+                "representative": 120, "industry": 120, "ownerPhone": 32, "businessType": 120,
+                "businessKind": 120, "roadAddress": 500, "detailAddress": 300, "postalCode": 20,
+                "province": 80, "district": 120, "administrativeDistrict": 120, "extraAddress": 300,
+            }
+            values = {key: text_value(key, limit) for key, limit in text_fields.items()}
+        except ValueError:
+            return self.error(400, "INVALID_REQUEST", "매장 정보를 확인해 주세요.")
+
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute("SELECT business_account_id FROM business_accounts WHERE business_account_id=%s "
+                           "AND status='ACTIVE' LIMIT 1 FOR UPDATE", (account_id,))
+            if not cursor.fetchone():
+                conn.rollback()
+                return self.error(403, "FORBIDDEN", "활성 사업자 계정이 아닙니다.")
+
+            internal_store_ids = getattr(self, "_internal_guest_store_public_ids", None)
+            if internal_store_ids is not None:
+                placeholders = ",".join(["%s"] * len(internal_store_ids))
+                cursor.execute("SELECT store_public_id FROM store_ownerships WHERE store_public_id IN (" + placeholders + ")",
+                               tuple(internal_store_ids))
+                used_store_ids = {row["store_public_id"] for row in cursor.fetchall()}
+                available_ids = sorted(internal_store_ids - used_store_ids)
+                if not available_ids:
+                    conn.rollback()
+                    return self.error(403, "STORE_SCOPE_DENIED", "내부 게스트에 허용된 미사용 매장 식별자가 없습니다.")
+                store_public_id = available_ids[0]
+            else:
+                store_public_id = str(uuid.uuid4())
+
+            cursor.execute("SELECT region_code FROM region_master WHERE region_code=%s "
+                           "AND code_system='MOIS_ADMIN_DONG' AND is_active=1 AND level=3 LIMIT 1", (region_code,))
+            if not cursor.fetchone():
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "활성 MOIS 행정동 코드를 확인해 주세요.")
+            cursor.execute(
+                "SELECT cm.category_code FROM category_master cm JOIN subcategory_master sm "
+                "ON sm.category_code=cm.category_code WHERE cm.category_code=%s AND sm.subcategory_code=%s "
+                "AND cm.is_active=1 AND sm.is_active=1 LIMIT 1", (category_code, subcategory_code),
+            )
+            if not cursor.fetchone():
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "활성 대분류와 소분류 조합을 확인해 주세요.")
+            cursor.execute(
+                "INSERT INTO store_ownerships (store_public_id, business_account_id, merchant_ref, store_name, "
+                "industry, phone, status, road_address, detail_address, postal_code, province, district, "
+                "administrative_district, administrative_code, latitude, longitude, location_confirmed, extra_address, "
+                "business_type, business_kind, representative, business_number, owner_phone, region_code, "
+                "region_code_system, category_code, subcategory_code) "
+                "VALUES (%s, %s, %s, %s, %s, %s, 'ACTIVE', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'MOIS_ADMIN_DONG', %s, %s)",
+                (store_public_id, account_id, store_public_id, store_name, values["industry"], phone,
+                 values["roadAddress"], values["detailAddress"], values["postalCode"], values["province"],
+                 values["district"], values["administrativeDistrict"], administrative_code, latitude, longitude,
+                 int(location_confirmed), values["extraAddress"], values["businessType"], values["businessKind"],
+                 values["representative"], business_number, values["ownerPhone"], region_code, category_code,
+                 subcategory_code),
+            )
+            conn.commit()
+            row = {
+                "store_public_id": store_public_id, "store_name": store_name, "industry": values["industry"],
+                "phone": phone, "road_address": values["roadAddress"], "detail_address": values["detailAddress"],
+                "postal_code": values["postalCode"], "province": values["province"], "district": values["district"],
+                "administrative_district": values["administrativeDistrict"], "administrative_code": administrative_code,
+                "latitude": latitude, "longitude": longitude, "location_confirmed": int(location_confirmed),
+                "extra_address": values["extraAddress"], "business_type": values["businessType"],
+                "business_kind": values["businessKind"], "representative": values["representative"],
+                "business_number": business_number, "owner_phone": values["ownerPhone"], "photo_count": 0,
+                "operating": 1, "coupon_publish_on": 1, "coupon_exposure_on": 1, "region_code": region_code,
+                "category_code": category_code, "subcategory_code": subcategory_code,
+            }
+            return self.send_json(201, self._store_profile_dto(row))
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.error(503, "SERVICE_UNAVAILABLE", "매장 등록을 완료할 수 없습니다.")
+        finally:
+            if conn:
+                conn.close()
+
+    def _business_registration(self):
+        context = self._business_registration_context()
+        if context is None:
+            return
+        account_id, scoped_store_ids = context
+        body = self._body()
+        if body is None:
+            return
+        if set(body) != {"email", "password", "store"} or not isinstance(body.get("store"), dict):
+            return self.error(400, "INVALID_REQUEST", "이메일, 비밀번호와 매장 정보를 확인해 주세요.")
+        email, password, store = body["email"], body["password"], body["store"]
+        if (not isinstance(email, str) or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email.strip())
+                or len(email.strip()) > 254 or not isinstance(password, str)
+                or not password or len(password) > 1024):
+            return self.error(400, "INVALID_REQUEST", "이메일과 비밀번호를 확인해 주세요.")
+
+        store_fields = {
+            "storePublicId", "name", "businessNumber", "representative", "industry", "phone",
+            "ownerPhone", "businessType", "businessKind", "roadAddress", "detailAddress",
+            "postalCode", "province", "district", "administrativeDistrict", "regionCode",
+            "categoryCode", "subcategoryCode",
+        }
+        required_store_fields = {
+            "storePublicId", "name", "businessNumber", "regionCode", "categoryCode", "subcategoryCode",
+        }
+        if set(store) - store_fields or required_store_fields - set(store):
+            return self.error(400, "INVALID_REQUEST", "매장 정보를 확인해 주세요.")
+        store_public_id = store.get("storePublicId")
+        if (not isinstance(store_public_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,190}", store_public_id)
+                or store_public_id not in scoped_store_ids):
+            return self.error(403, "STORE_SCOPE_DENIED", "등록 가능한 매장 범위가 아닙니다.")
+
+        def normalized_text(key, limit, *, required=False):
+            value = store.get(key)
+            if value is None and not required:
+                return None
+            if not isinstance(value, str) or len(value.strip()) > limit:
+                raise ValueError("invalid store text")
+            value = value.strip()
+            if required and not value:
+                raise ValueError("missing store text")
+            return value or None
+
+        try:
+            name = normalized_text("name", 191, required=True)
+            business_number = normalized_text("businessNumber", 20, required=True)
+            if not re.fullmatch(r"(?:[0-9]{10}|[0-9]{3}-[0-9]{2}-[0-9]{5})", business_number):
+                raise ValueError("invalid business number")
+            region_code = store.get("regionCode")
+            category_code = store.get("categoryCode")
+            subcategory_code = store.get("subcategoryCode")
+            if (not isinstance(region_code, str) or not re.fullmatch(r"[0-9]{10}", region_code)
+                    or not isinstance(category_code, str) or not category_code.strip()
+                    or len(category_code.strip()) > 64
+                    or not isinstance(subcategory_code, str) or not subcategory_code.strip()
+                    or len(subcategory_code.strip()) > 64):
+                raise ValueError("invalid store classification")
+            category_code, subcategory_code = category_code.strip(), subcategory_code.strip()
+            text_fields = {
+                "representative": ("representative", 120), "industry": ("industry", 120),
+                "phone": ("phone", 32), "ownerPhone": ("owner_phone", 32),
+                "businessType": ("business_type", 120), "businessKind": ("business_kind", 120),
+                "roadAddress": ("road_address", 500), "detailAddress": ("detail_address", 300),
+                "postalCode": ("postal_code", 20), "province": ("province", 80),
+                "district": ("district", 120), "administrativeDistrict": ("administrative_district", 120),
+            }
+            store_values = {column: normalized_text(key, limit)
+                            for key, (column, limit) in text_fields.items()}
+        except ValueError:
+            return self.error(400, "INVALID_REQUEST", "매장 정보를 확인해 주세요.")
+
+        iterations, salt = 310000, os.urandom(16)
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
+        password_hash = "pbkdf2_sha256${}${}${}".format(
+            iterations, base64.b64encode(salt).decode("ascii"), base64.b64encode(digest).decode("ascii")
+        )
+        conn = None
+        try:
+            conn = db()
+            cursor = conn.cursor(dictionary=True)
+            cursor.execute(
+                "SELECT business_account_id FROM business_accounts WHERE business_account_id=%s OR email=%s "
+                "LIMIT 1 FOR UPDATE",
+                (account_id, email.strip()),
+            )
+            if cursor.fetchone():
+                conn.rollback()
+                return self.error(409, "CONFLICT", "사업자 계정 또는 이메일이 이미 등록되어 있습니다.")
+            cursor.execute(
+                "SELECT store_public_id FROM store_ownerships WHERE store_public_id=%s LIMIT 1 FOR UPDATE",
+                (store_public_id,),
+            )
+            if cursor.fetchone():
+                conn.rollback()
+                return self.error(409, "CONFLICT", "매장 식별자가 이미 등록되어 있습니다.")
+            cursor.execute(
+                "SELECT region_code FROM region_master WHERE region_code=%s AND is_active=1 "
+                "AND CHAR_LENGTH(region_code)=10 AND BINARY region_code REGEXP BINARY '^[0-9]{10}$' LIMIT 1",
+                (region_code,),
+            )
+            if not cursor.fetchone():
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "활성 TKB_REGION10 지역 코드를 확인해 주세요.")
+            cursor.execute(
+                "SELECT cm.category_code FROM category_master cm JOIN subcategory_master sm "
+                "ON sm.category_code=cm.category_code WHERE cm.category_code=%s AND sm.subcategory_code=%s "
+                "AND cm.is_active=1 AND sm.is_active=1 LIMIT 1",
+                (category_code, subcategory_code),
+            )
+            if not cursor.fetchone():
+                conn.rollback()
+                return self.error(400, "INVALID_REQUEST", "활성 카테고리와 하위 카테고리 조합을 확인해 주세요.")
+            cursor.execute(
+                "INSERT INTO business_accounts (business_account_id, email, password_hash, status) "
+                "VALUES (%s, %s, %s, 'ACTIVE')",
+                (account_id, email.strip(), password_hash),
+            )
+            cursor.execute(
+                "INSERT INTO store_ownerships (store_public_id, business_account_id, merchant_ref, store_name, "
+                "industry, phone, status, road_address, detail_address, postal_code, province, district, "
+                "administrative_district, business_type, business_kind, representative, business_number, owner_phone, "
+                "region_code, category_code, subcategory_code) "
+                "VALUES (%s, %s, %s, %s, %s, %s, 'ACTIVE', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                (store_public_id, account_id, store_public_id, name, store_values["industry"],
+                 store_values["phone"], store_values["road_address"], store_values["detail_address"],
+                 store_values["postal_code"], store_values["province"], store_values["district"],
+                 store_values["administrative_district"], store_values["business_type"],
+                 store_values["business_kind"], store_values["representative"], business_number,
+                 store_values["owner_phone"], region_code, category_code, subcategory_code),
+            )
+            conn.commit()
+            row = {
+                "store_public_id": store_public_id, "store_name": name,
+                "industry": store_values["industry"], "phone": store_values["phone"],
+                "road_address": store_values["road_address"], "detail_address": store_values["detail_address"],
+                "postal_code": store_values["postal_code"], "province": store_values["province"],
+                "district": store_values["district"], "administrative_district": store_values["administrative_district"],
+                "administrative_code": None, "latitude": None, "longitude": None,
+                "location_confirmed": 0, "extra_address": None,
+                "business_type": store_values["business_type"], "business_kind": store_values["business_kind"],
+                "representative": store_values["representative"], "business_number": business_number,
+                "referrer_number": None, "owner_phone": store_values["owner_phone"], "photo_count": 0,
+                "operating": 1, "coupon_publish_on": 1, "coupon_exposure_on": 1,
+                "region_code": region_code, "category_code": category_code,
+                "subcategory_code": subcategory_code,
+            }
+            return self.send_json(201, {
+                "businessAccountId": account_id, "store": self._store_profile_dto(row),
+            })
+        except Exception:
+            if conn:
+                conn.rollback()
+            return self.error(503, "SERVICE_UNAVAILABLE", "사업자 등록을 완료할 수 없습니다.")
         finally:
             if conn:
                 conn.close()
@@ -1604,6 +2078,7 @@ class Handler(BaseHTTPRequestHandler):
         issued_count = body.get("issuedCount")
         rules = body.get("rulesJson")
         target_region_codes = body.get("targetRegionCodes")
+        target_region_code_system = body.get("targetRegionCodeSystem")
         category_code = body.get("categoryCode")
         subcategory_code = body.get("subcategoryCode")
         if (not isinstance(title, str) or not title.strip() or len(title.strip()) > 120
@@ -1612,6 +2087,8 @@ class Handler(BaseHTTPRequestHandler):
                 or not isinstance(expires_at, str) or not expires_at
                 or isinstance(issued_count, bool) or not isinstance(issued_count, int) or not 1 <= issued_count <= 2147483647
                 or not isinstance(rules, (dict, list))
+                or (target_region_codes is None and target_region_code_system not in (None,))
+                or (target_region_codes is not None and target_region_code_system != "MOIS_ADMIN_DONG")
                 or (target_region_codes is not None and (
                     not isinstance(target_region_codes, list) or len(target_region_codes) > 4000
                     or any(not isinstance(code, str) or not re.fullmatch(r"[0-9]{10}", code)
@@ -1648,12 +2125,14 @@ class Handler(BaseHTTPRequestHandler):
         coupon_id = str(uuid.uuid4())
         cursor.execute(
             "INSERT INTO coupons (coupon_public_id, merchant_ref, store_public_id, title, status, discount_type, discount_value, "
-            "expires_at, issued_count, claimed_count, rules_json, category_code, subcategory_code, target_region_codes, created_at) "
-            "VALUES (%s, %s, %s, %s, 'draft', %s, %s, %s, %s, 0, %s, %s, %s, %s, NOW(6))",
+            "expires_at, issued_count, claimed_count, rules_json, category_code, subcategory_code, target_region_codes, "
+            "target_region_code_system, created_at) "
+            "VALUES (%s, %s, %s, %s, 'draft', %s, %s, %s, %s, 0, %s, %s, %s, %s, %s, NOW(6))",
             (coupon_id, store["merchant_ref"], store_public_id, title.strip(), discount_type, discount_value,
              expires_value, issued_count, json.dumps(rules, ensure_ascii=False, separators=(",", ":")),
              category_code, subcategory_code,
-             json.dumps(target_region_codes, separators=(",", ":")) if target_region_codes is not None else None),
+             json.dumps(target_region_codes, separators=(",", ":")) if target_region_codes is not None else None,
+             target_region_code_system),
         )
         conn.commit()
         return self.send_json(201, {
@@ -1661,7 +2140,7 @@ class Handler(BaseHTTPRequestHandler):
             "title": title.strip(), "status": "draft", "discountType": discount_type,
             "discountValue": discount_value, "expiresAt": expires_value.isoformat(timespec="seconds"),
             "issuedCount": issued_count, "claimedCount": 0,
-            "targetRegionCodes": target_region_codes,
+            "targetRegionCodes": target_region_codes, "targetRegionCodeSystem": target_region_code_system,
             "categoryCode": category_code, "subcategoryCode": subcategory_code,
         })
 

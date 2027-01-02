@@ -234,10 +234,11 @@ class ConsumerApiTests(unittest.TestCase):
             handler.do_GET()
         self.assertEqual(handler.responses[0], (200, {"regions": [{
             "regionCode": "1100000001", "parentRegionCode": "1100000000",
-            "codeSystem": "TKB_REGION10", "level": 3,
+            "codeSystem": "MOIS_ADMIN_DONG", "level": 3,
             "sidoName": "서울특별시", "sigunguName": "종로구", "dongName": "청운동",
             "isActive": True,
         }]}))
+        self.assertIn("code_system='MOIS_ADMIN_DONG'", cursor.execute.call_args.args[0])
         self.assertIn("is_active=1", cursor.execute.call_args.args[0])
         self.assertIn("CHAR_LENGTH(region_code)=10", cursor.execute.call_args.args[0])
         self.assertIn("REGEXP BINARY '^[0-9]{10}$'", cursor.execute.call_args.args[0])
@@ -250,7 +251,9 @@ class ConsumerApiTests(unittest.TestCase):
             with patch.object(self.api.urllib.request, "urlopen") as urlopen:
                 with patch.object(self.api, "db") as db:
                     handler.do_GET()
-        self.assertEqual(handler.responses, [(503, {"error": "service_unavailable"})])
+        self.assertEqual(handler.responses, [(503, {"error": {
+            "code": "ADDRESS_PROVIDER_NOT_CONFIGURED", "message": "주소 검색 서비스 설정이 없습니다."
+        }})])
         urlopen.assert_not_called()
         db.assert_not_called()
 
@@ -319,6 +322,28 @@ class ConsumerApiTests(unittest.TestCase):
         self.assertIn("mapping.is_verified=1", mapping_sql)
         self.assertIn("mapping.valid_to IS NULL OR mapping.valid_to>CURRENT_TIMESTAMP(6)", mapping_sql)
         self.assertIn("destination.is_active=1", mapping_sql)
+
+    def test_address_search_keeps_unverified_mapping_unmapped(self):
+        handler = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=주소")
+        provider = {"results": {
+            "common": {"errorCode": "0", "totalCount": "1"},
+            "juso": [{
+                "roadAddr": "도로명", "roadAddrPart1": "기본", "roadAddrPart2": "",
+                "jibunAddr": "지번", "zipNo": "00000", "siNm": "시도", "sggNm": "",
+                "emdNm": "동", "admCd": "opaque-unverified-code", "rnMgtSn": "", "bdMgtSn": "",
+            }],
+        }}
+        cursor = Mock(); cursor.fetchall.return_value = []
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, {"JUSO_API_KEY": "unit-only-key"}, clear=True):
+            with patch.object(self.api.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(provider).encode())):
+                with patch.object(self.api, "db", return_value=connection):
+                    handler.do_GET()
+        item = handler.responses[0][1]["items"][0]
+        self.assertIsNone(item["regionCode"])
+        self.assertEqual(item["regionMappingStatus"], "UNMAPPED")
+        self.assertIn("mapping.is_verified=1", cursor.execute.call_args.args[0])
+        self.assertEqual(cursor.execute.call_args.args[1][0], "JUSO_ADM_CD")
 
     def test_address_search_rejects_unapproved_parameters_before_provider_call(self):
         handler = _handler(self.api.Handler, "/api/v1/addresses/search?keyword=주소&confmKey=client-value")
@@ -481,6 +506,7 @@ class ConsumerApiTests(unittest.TestCase):
         row = {
             "coupon_public_id": "coupon-region-1", "title": "Gangnam", "status": "published",
             "target_region_codes": json.dumps(["1168010100", "1168010300"]),
+            "target_region_code_system": "MOIS_ADMIN_DONG",
             "category_code": "food", "subcategory_code": "korean",
         }
         dto = self.api.public_coupon_dto(row)
@@ -491,7 +517,7 @@ class ConsumerApiTests(unittest.TestCase):
         self.assertEqual(dto["id"], "coupon-region-1")
         self.assertIsNone(self.api.public_coupon_dto({
             "coupon_public_id": "coupon-unassigned", "title": "Unassigned", "status": "published",
-            "target_region_codes": None,
+            "target_region_codes": None, "target_region_code_system": None,
         })["region_codes"])
         with self.assertRaises(ValueError):
             self.api.public_coupon_dto({
@@ -950,6 +976,173 @@ class MerchantApiTests(unittest.TestCase):
             401, {"code": "UNAUTHORIZED", "message": "인증이 필요합니다."}
         )
         db.assert_not_called()
+
+    def test_business_registration_requires_staging_gate_and_accepted_source_ip(self):
+        body = json.dumps({"email": "new@example.test", "password": "unit-only-password"}).encode()
+        headers = {
+            "Content-Length": str(len(body)), "X-Forwarded-Proto": "https",
+            "X-Real-IP": "182.209.186.56",
+        }
+        denied = _handler(self.api.Handler, "/api/v1/business/auth/register", {
+            **headers, "Authorization": "Bearer unexpected",
+        }, body)
+        with patch.object(self.api, "db") as database:
+            denied.do_POST()
+        self.assertEqual(denied.responses[0][0], 401)
+        database.assert_not_called()
+
+        denied = _handler(self.api.Handler, "/api/v1/business/auth/register", {
+            **headers, "X-Real-IP": "198.51.100.9",
+        }, body)
+        with patch.dict(os.environ, {
+            "APP_ENV": "staging", "STAGING_BUSINESS_REGISTRATION_ENABLED": "true",
+            "STAGING_GUEST_ENABLED": "true",
+        }, clear=False):
+            with patch.dict(self.api.CFG, {"DB_NAME": "tkb_v2_staging"}):
+                with patch.object(self.api, "db") as database:
+                    denied.do_POST()
+        self.assertEqual(denied.responses[0][0], 403)
+        database.assert_not_called()
+
+    def test_business_registration_inserts_only_account_with_pbkdf2_password_hash(self):
+        body = json.dumps({"email": "  owner@example.test ", "password": "unit-only-password"}).encode()
+        handler = _handler(self.api.Handler, "/api/v1/business/auth/register", {
+            "Content-Length": str(len(body)), "X-Forwarded-Proto": "https",
+            "X-Real-IP": "182.209.186.56",
+        }, body)
+        cursor = Mock()
+        connection = self._conn(cursor)
+        with patch.dict(os.environ, {
+            "APP_ENV": "staging", "STAGING_BUSINESS_REGISTRATION_ENABLED": "true",
+            "STAGING_GUEST_ENABLED": "true",
+        }, clear=False):
+            with patch.dict(self.api.CFG, {"DB_NAME": "tkb_v2_staging"}):
+                with patch.object(self.api, "db", return_value=connection):
+                    handler.do_POST()
+        status, response = handler.responses[0]
+        self.assertEqual(status, 201)
+        self.assertEqual(response["status"], "ACTIVE")
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("INSERT INTO business_accounts", sql)
+        self.assertEqual(params[0], response["businessAccountId"])
+        self.assertEqual(params[1], "owner@example.test")
+        self.assertRegex(params[2], r"^pbkdf2_sha256\$310000\$")
+        self.assertNotEqual(params[2], "unit-only-password")
+        self.assertNotIn("store_ownerships", sql)
+        self.assertNotIn("unit-only-password", json.dumps(handler.responses))
+        connection.commit.assert_called_once()
+
+    def test_store_creation_requires_bearer_and_validates_master_codes(self):
+        body = json.dumps({
+            "name": "단위 매장", "businessNumber": "123-45-67890", "phone": "02-1234-5678",
+            "regionCode": "1111051500", "categoryCode": "food", "subcategoryCode": "unknown",
+        }).encode()
+        missing_auth = _handler(self.api.Handler, "/api/v1/business/stores", {
+            "Content-Length": str(len(body)),
+        }, body)
+        with patch.object(self.api, "db") as database:
+            missing_auth.do_POST()
+        self.assertEqual(missing_auth.responses[0][0], 401)
+        database.assert_not_called()
+
+        invalid_master = _handler(self.api.Handler, "/api/v1/business/stores", {
+            "Authorization": "Bearer " + self._token(), "Content-Length": str(len(body)),
+        }, body)
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"business_account_id": "business-unit-1"}, {"region_code": "1111051500"}, None,
+        ]
+        connection = self._conn(cursor)
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                invalid_master.do_POST()
+        self.assertEqual(invalid_master.responses[0][0], 400)
+        self.assertEqual(cursor.execute.call_count, 3)
+        self.assertFalse(any("INSERT INTO store_ownerships" in call.args[0]
+                             for call in cursor.execute.call_args_list))
+        connection.rollback.assert_called_once()
+
+    def test_store_creation_maps_verified_master_codes_and_server_owned_identifier(self):
+        body = json.dumps({
+            "name": "단위 매장", "businessNumber": "123-45-67890", "phone": "02-1234-5678",
+            "administrativeCode": "1168010100", "regionCode": "1111051500",
+            "categoryCode": "food", "subcategoryCode": "korean",
+            "roadAddress": "서울특별시 종로구 청운동", "latitude": 37.58, "longitude": 126.97,
+            "locationConfirmed": True,
+        }).encode()
+        handler = _handler(self.api.Handler, "/api/v1/business/stores", {
+            "Authorization": "Bearer " + self._token(), "Content-Length": str(len(body)),
+        }, body)
+        cursor = Mock()
+        cursor.fetchone.side_effect = [
+            {"business_account_id": "business-unit-1"}, {"region_code": "1111051500"},
+            {"category_code": "food"},
+        ]
+        connection = self._conn(cursor)
+        server_store_id = "store-server-generated"
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api.uuid, "uuid4", return_value=server_store_id):
+                with patch.object(self.api, "db", return_value=connection):
+                    handler.do_POST()
+        status, response = handler.responses[0]
+        self.assertEqual(status, 201)
+        self.assertEqual(response["storePublicId"], server_store_id)
+        self.assertEqual(response["regionCode"], "1111051500")
+        self.assertEqual(response["administrativeCode"], "1168010100")
+        self.assertEqual(response["categoryCode"], "food")
+        self.assertEqual(response["subcategoryCode"], "korean")
+        region_sql, region_params = cursor.execute.call_args_list[1].args
+        self.assertIn("code_system='MOIS_ADMIN_DONG'", region_sql)
+        self.assertEqual(region_params, ("1111051500",))
+        category_sql, category_params = cursor.execute.call_args_list[2].args
+        self.assertIn("category_master", category_sql)
+        self.assertIn("subcategory_master", category_sql)
+        self.assertEqual(category_params, ("food", "korean"))
+        insert_sql, insert_params = cursor.execute.call_args_list[3].args
+        self.assertIn("region_code_system", insert_sql)
+        self.assertIn("'MOIS_ADMIN_DONG'", insert_sql)
+        self.assertIn("administrative_code", insert_sql)
+        self.assertEqual(insert_sql.count("%s"), len(insert_params))
+        self.assertEqual(insert_params[0:4], (server_store_id, "business-unit-1", server_store_id, "단위 매장"))
+        self.assertEqual(insert_params[-3:], ("1111051500", "food", "korean"))
+        connection.commit.assert_called_once()
+
+    def test_staging_guest_store_list_is_limited_to_fixed_account_and_supports_its_stores(self):
+        secret = TEST_SECRET
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": secret}, clear=False):
+            token = self.api._issue_access_token(
+                self.api.STAGING_GUEST_BUSINESS_ACCOUNT_ID,
+                staging_guest_store_public_id=self.api.STAGING_GUEST_STORE_PUBLIC_ID,
+            )
+        handler = _handler(self.api.Handler, "/api/v1/business/stores", {
+            "Authorization": "Bearer " + token,
+            "X-Forwarded-Proto": "https", "X-Real-IP": "182.209.186.56",
+        })
+        handler.client_address = ("127.0.0.1", 12345)
+        cursor = Mock()
+        cursor.fetchall.return_value = [
+            {"store_public_id": "stg-store-0001", "store_name": "기존 테스트 매장",
+             "industry": "한식", "phone": "02-1234-5678", "status": "ACTIVE",
+             "region_code": "1111051500", "category_code": "food", "subcategory_code": "korean"},
+            {"store_public_id": "stg-store-0002", "store_name": "추가 테스트 매장",
+             "industry": "카페", "phone": "02-2345-6789", "status": "ACTIVE",
+             "region_code": "1111051500", "category_code": "food", "subcategory_code": "cafe"},
+        ]
+        connection = self._conn(cursor)
+        with patch.dict(os.environ, {
+            "APP_ENV": "staging", "STAGING_GUEST_ENABLED": "true",
+            "BUSINESS_JWT_SECRET": secret,
+        }, clear=False):
+            with patch.dict(self.api.CFG, {"DB_NAME": "tkb_v2_staging"}):
+                with patch.object(self.api, "db", return_value=connection):
+                    handler.do_GET()
+        self.assertEqual(handler.responses[0][0], 200)
+        self.assertEqual([row["storePublicId"] for row in handler.responses[0][1]],
+                         ["stg-store-0001", "stg-store-0002"])
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("WHERE so.business_account_id = %s", sql)
+        self.assertNotIn("store_public_id = %s", sql)
+        self.assertEqual(params, (self.api.STAGING_GUEST_BUSINESS_ACCOUNT_ID,))
 
     def test_wallet_lots_get_requires_wallet_read_scope(self):
         token = _jwt({
@@ -1626,10 +1819,12 @@ class MerchantApiTests(unittest.TestCase):
                "status": "DRAFT", "discount_type": "AMOUNT", "discount_value": 500,
                "expires_at": "2027-02-01T00:00:00Z", "issued_count": 4, "claimed_count": 1,
                "rules_json": json.dumps(rules), "target_region_codes": json.dumps(["1168010100"]),
+               "target_region_code_system": "MOIS_ADMIN_DONG",
                "category_code": "food", "subcategory_code": "korean"}
         dto = handler._coupon_dto(row, "store-path")
         self.assertEqual(dto["rulesJson"], rules)
         self.assertEqual(dto["targetRegionCodes"], ["1168010100"])
+        self.assertEqual(dto["targetRegionCodeSystem"], "MOIS_ADMIN_DONG")
         self.assertEqual(dto["categoryCode"], "food")
         self.assertEqual(dto["subcategoryCode"], "korean")
         self.assertNotIn("merchant_ref", dto)
@@ -1640,6 +1835,7 @@ class MerchantApiTests(unittest.TestCase):
             "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
             "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
             "rulesJson": {"minimumPurchase": 1000}, "targetRegionCodes": ["1168010100", "1168010300"],
+            "targetRegionCodeSystem": "MOIS_ADMIN_DONG",
             "categoryCode": "food", "subcategoryCode": "korean",
             "merchant_ref": "attacker-ref",
         }).encode()
@@ -1665,15 +1861,18 @@ class MerchantApiTests(unittest.TestCase):
         self.assertEqual(response["storePublicId"], "store-path")
         self.assertEqual(response["status"], "draft")
         self.assertEqual(response["targetRegionCodes"], ["1168010100", "1168010300"])
+        self.assertEqual(response["targetRegionCodeSystem"], "MOIS_ADMIN_DONG")
         self.assertEqual(response["categoryCode"], "food")
         self.assertEqual(response["subcategoryCode"], "korean")
         insert_sql, insert_params = cursor.execute.call_args_list[-1].args
         self.assertIn("INSERT INTO coupons", insert_sql)
         self.assertIn("target_region_codes", insert_sql)
+        self.assertIn("target_region_code_system", insert_sql)
         self.assertIn("category_code, subcategory_code", insert_sql)
         self.assertEqual(insert_params[1], "verified-internal-ref")
         self.assertEqual(insert_params[9:11], ("food", "korean"))
-        self.assertEqual(json.loads(insert_params[-1]), ["1168010100", "1168010300"])
+        self.assertEqual(json.loads(insert_params[-2]), ["1168010100", "1168010300"])
+        self.assertEqual(insert_params[-1], "MOIS_ADMIN_DONG")
         region_sql = cursor.execute.call_args_list[1].args[0]
         self.assertIn("FROM region_master WHERE is_active=1", region_sql)
         self.assertIn("CHAR_LENGTH(region_code)=10", region_sql)
@@ -1740,6 +1939,7 @@ class MerchantApiTests(unittest.TestCase):
             "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
             "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
             "rulesJson": {"minimumPurchase": 1000}, "targetRegionCodes": ["강남구"],
+            "targetRegionCodeSystem": "MOIS_ADMIN_DONG",
         }).encode()
         cursor = Mock()
         cursor.fetchone.return_value = {
@@ -1793,6 +1993,7 @@ class MerchantApiTests(unittest.TestCase):
             "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
             "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
             "rulesJson": {"minimumPurchase": 1000}, "targetRegionCodes": ["9999999999"],
+            "targetRegionCodeSystem": "MOIS_ADMIN_DONG",
             "categoryCode": "food", "subcategoryCode": "korean",
         }).encode()
         cursor = Mock()
@@ -1814,6 +2015,32 @@ class MerchantApiTests(unittest.TestCase):
         }))
         self.assertIn("is_active=1", cursor.execute.call_args_list[1].args[0])
         self.assertFalse(any("INSERT INTO coupons" in call.args[0] for call in cursor.execute.call_args_list))
+        connection.rollback.assert_called_once()
+
+    def test_coupon_creation_rejects_region_codes_without_the_mois_system(self):
+        body = json.dumps({
+            "title": "Unit coupon", "discountType": "FIXED", "discountValue": 500,
+            "expiresAt": "2027-02-01T00:00:00+09:00", "issuedCount": 4,
+            "rulesJson": {"minimumPurchase": 1000}, "targetRegionCodes": ["1168010100"],
+            "targetRegionCodeSystem": "TKB_REGION10",
+        }).encode()
+        cursor = Mock()
+        cursor.fetchone.return_value = {
+            "store_public_id": "store-path", "merchant_ref": "verified-internal-ref",
+            "store_name": "Unit", "industry": None, "phone": None, "status": "ACTIVE",
+        }
+        connection = self._conn(cursor)
+        handler = _handler(
+            self.api.Handler, "/api/v1/business/stores/store-path/coupons",
+            {"Authorization": "Bearer " + self._token(), "Content-Length": str(len(body))}, body,
+        )
+        with patch.dict(os.environ, {"BUSINESS_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "db", return_value=connection):
+                handler.do_POST()
+        self.assertEqual(handler.responses[0], (400, {
+            "code": "INVALID_REQUEST", "message": "쿠폰 정보를 확인해 주세요."
+        }))
+        self.assertEqual(cursor.execute.call_count, 1)
         connection.rollback.assert_called_once()
 
     def test_wallet_ledger_returns_documented_six_field_rows_for_owned_store(self):
@@ -1979,6 +2206,31 @@ class DashboardApiTests(unittest.TestCase):
         self.assertNotIn("wallet:read", invalid_claims["scope"])
         self.assertEqual(invalid_claims["wallet_read_store_public_ids"], [])
 
+    def test_wallet_summary_get_returns_read_only_balance_and_event_credit_totals(self):
+        token = _jwt({
+            "role": "dashboard_admin", "scope": ["wallet:read"],
+            "store_public_ids": ["store-path"],
+            "wallet_read_store_public_ids": ["store-path"], "exp": int(time.time()) + 300,
+        })
+        handler = _handler(
+            self.api.Handler, "/api/v1/dashboard/stores/store-path/wallet",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro", side_effect=[
+                [("store-path",)], [(12500,)], [(3000, 2, "2027-02-01T00:00:00")],
+            ]) as query_ro:
+                handler.do_GET()
+        self.assertEqual(handler.responses[0], (200, {
+            "storePublicId": "store-path", "availableBalanceWon": 12500,
+            "eventCreditSummary": {
+                "availableWon": 3000, "lotCount": 2, "nextExpiryAt": "2027-02-01T00:00:00",
+            },
+        }))
+        self.assertEqual(query_ro.call_count, 3)
+        self.assertIn("wallet_deposits", query_ro.call_args_list[1].args[0])
+        self.assertIn("wallet_credit_lots", query_ro.call_args_list[2].args[0])
+
     def test_admin_login_wrong_password_is_generic_and_never_queries_database(self):
         handler = self._login(password="incorrect-password")
         with patch.dict(os.environ, self._dashboard_auth_environment(), clear=False):
@@ -2130,10 +2382,11 @@ class DashboardApiTests(unittest.TestCase):
             handler.do_GET()
         self.assertEqual(handler.responses[0], (200, {"regions": [{
             "regionCode": "1100000001", "parentRegionCode": "1100000000",
-            "codeSystem": "TKB_REGION10", "level": 3,
+            "codeSystem": "MOIS_ADMIN_DONG", "level": 3,
             "sidoName": "서울특별시", "sigunguName": "종로구", "dongName": "청운동",
             "isActive": True,
         }]}))
+        self.assertIn("code_system='MOIS_ADMIN_DONG'", query_ro.call_args.args[0])
         self.assertIn("is_active=1", query_ro.call_args.args[0])
         self.assertIn("CHAR_LENGTH(region_code)=10", query_ro.call_args.args[0])
 
@@ -2212,7 +2465,10 @@ class DashboardApiTests(unittest.TestCase):
         self.assertIn("business-unit-1".encode().hex(), owner_sql)
         self.assertIn("store-path".encode().hex(), owner_sql)
         self.assertIn("store_ownerships", owner_sql)
-        self.assertIn("internal-ref".encode().hex(), coupon_sql)
+        self.assertIn("FROM coupons", coupon_sql)
+        self.assertIn("store_public_id =", coupon_sql)
+        self.assertIn("store-path".encode().hex(), coupon_sql)
+        self.assertNotIn("merchant_ref", coupon_sql)
         self.assertIn("rules_json", coupon_sql)
         self.assertNotIn("merchant_ref", str(coupon))
         self.assertNotIn("id", coupon)
@@ -2344,12 +2600,316 @@ class DashboardApiTests(unittest.TestCase):
             self.assertEqual(handler.responses, [(403, {"error": "forbidden"})])
             writer.assert_not_called()
 
+    def test_membership_get_fails_closed_without_read_scope_and_allowlist(self):
+        cases = (
+            {"role": "dashboard_admin", "scope": [],
+             "membership_read_store_public_ids": ["store-public-unit"],
+             "store_public_ids": ["store-public-unit"]},
+            {"role": "dashboard_admin", "scope": ["membership:read"],
+             "membership_read_store_public_ids": [],
+             "store_public_ids": ["store-public-unit"]},
+        )
+        for claims in cases:
+            claims["exp"] = int(time.time()) + 300
+            handler = _handler(
+                self.api.Handler, "/api/v1/dashboard/memberships/business/business-unit-1",
+                {"Authorization": "Bearer " + _jwt(claims)},
+            )
+            with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+                with patch.object(self.api, "query_ro") as query_ro:
+                    handler.do_GET()
+            self.assertEqual(handler.responses, [(403, {"error": "forbidden"})])
+            query_ro.assert_not_called()
+
+    def test_membership_get_returns_business_membership_only_with_read_scoped_store(self):
+        token = _jwt({
+            "role": "dashboard_admin", "scope": ["membership:read"],
+            "store_public_ids": ["store-public-unit"],
+            "membership_read_store_public_ids": ["store-public-unit"],
+            "exp": int(time.time()) + 300,
+        })
+        payload = {
+            "businessAccountId": "business-unit-1", "signupAt": None,
+            "promotionDays": 30, "promotionExpiresAt": None, "updatedAt": None,
+        }
+        handler = _handler(
+            self.api.Handler, "/api/v1/dashboard/memberships/business/business-unit-1",
+            {"Authorization": "Bearer " + token},
+        )
+        with patch.dict(os.environ, {"DASHBOARD_JWT_SECRET": TEST_SECRET}, clear=False):
+            with patch.object(self.api, "query_ro", return_value=[(json.dumps(payload),)]) as query_ro:
+                handler.do_GET()
+        self.assertEqual(handler.responses, [(200, {"membership": payload})])
+        sql = query_ro.call_args.args[0]
+        self.assertIn("FROM business_accounts AS ba LEFT JOIN business_memberships", sql)
+        self.assertIn(self.api._sql_text("store-public-unit"), sql)
+
     def test_unknown_route_returns_not_found_without_query(self):
         handler = _handler(self.api.Handler, "/api/unknown")
         with patch.object(self.api, "query_ro") as query_ro:
             handler.do_GET()
         handler._send.assert_called_once_with(404, {"ok": False, "error": "not_found"})
         query_ro.assert_not_called()
+
+
+class InternalGuestContractTests(unittest.TestCase):
+    """Internal-mode contracts; all DB/provider operations are mocked locally."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.consumer = _load_module("consumer_internal_contract", "consumer/server.py")
+        cls.merchant = _load_module(
+            "merchant_internal_contract", "merchant/server.py",
+            env_path="/opt/tkb-v2/merchant/.env",
+        )
+        cls.dashboard = _load_module(
+            "dashboard_internal_contract", "dashboard/server.py",
+            env_path="/opt/tkb-v2/dashboard/.env",
+        )
+
+    def _internal_env(self, **extra):
+        return {
+            "APP_ENV": "internal", "INTERNAL_GUEST_ENABLED": "true",
+            "DB_NAME": "unit_test",
+            "INTERNAL_GUEST_ALLOWED_DB_NAMES": "unit_test",
+            "INTERNAL_GUEST_STORE_PUBLIC_IDS": "store-one,store-two",
+            "INTERNAL_GUEST_CONSUMER_REF": "consumer-internal-unit",
+            "INTERNAL_GUEST_BUSINESS_ACCOUNT_ID": "business-internal-unit",
+            **extra,
+        }
+
+    def test_consumer_internal_guest_gate_requires_all_explicit_guards(self):
+        handler = _handler(self.consumer.Handler, "/")
+        with patch.dict(os.environ, self._internal_env(), clear=True):
+            context = self.consumer._internal_guest_context(handler, "consumer")
+            self.assertEqual(context["consumer_ref"], "consumer-internal-unit")
+            self.assertEqual(context["store_public_ids"], ["store-one", "store-two"])
+        for override in (
+            {"APP_ENV": "staging"}, {"INTERNAL_GUEST_ENABLED": "false"},
+            {"DB_NAME": "other-db"}, {"INTERNAL_GUEST_ALLOWED_DB_NAMES": "another-db"},
+        ):
+            with self.subTest(override=override):
+                with patch.dict(os.environ, self._internal_env(**override), clear=True):
+                    with self.assertRaises(RuntimeError):
+                        self.consumer._internal_guest_context(handler, "consumer")
+
+    def test_consumer_internal_guest_no_auth_is_scoped_and_invalid_bearer_does_not_fallback(self):
+        env = self._internal_env()
+        handler = _handler(self.consumer.Handler, "/api/v1/coupons")
+        cursor = Mock(); cursor.fetchall.return_value = []
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.consumer, "db", return_value=connection):
+                handler.do_GET()
+        self.assertEqual(handler.responses, [(200, {"coupons": []})])
+        sql, params = cursor.execute.call_args.args
+        self.assertIn("store_public_id IN", sql)
+        self.assertEqual(params, ("store-one", "store-two"))
+
+        invalid = _handler(self.consumer.Handler, "/api/v1/coupons", {"Authorization": "Bearer not-a-token"})
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.consumer, "db") as database:
+                invalid.do_GET()
+        self.assertEqual(invalid.responses, [(401, {"error": "unauthorized"})])
+        database.assert_not_called()
+
+    def test_consumer_internal_gate_failure_is_unavailable_not_unauthorized(self):
+        handler = _handler(self.consumer.Handler, "/api/v1/coupons")
+        with patch.dict(os.environ, {"APP_ENV": "internal", "DB_NAME": "tkb_internal_unit"}, clear=True):
+            with patch.object(self.consumer, "db") as database:
+                handler.do_GET()
+        self.assertEqual(handler.responses, [(503, {"error": "guest_unavailable"})])
+        database.assert_not_called()
+
+    def test_consumer_internal_claim_and_cancel_sql_are_store_allowlisted(self):
+        env = self._internal_env()
+        claim = _handler(
+            self.consumer.Handler, "/api/v1/coupons/coupon-outside/claims",
+            {"Idempotency-Key": "internal-claim"},
+        )
+        claim_cursor = Mock(); claim_cursor.fetchone.return_value = None
+        claim_connection = Mock(); claim_connection.cursor.return_value = claim_cursor
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.consumer, "db", return_value=claim_connection):
+                claim.do_POST()
+        self.assertEqual(claim.responses, [(404, {"error": "coupon_not_found"})])
+        claim_sql, claim_params = claim_cursor.execute.call_args.args
+        self.assertIn("store_public_id IN", claim_sql)
+        self.assertEqual(claim_params, ("coupon-outside", "store-one", "store-two"))
+        claim_connection.rollback.assert_called_once()
+
+        cancel = _handler(self.consumer.Handler, "/api/v1/claims/42/cancel")
+        cancel_cursor = Mock(); cancel_cursor.fetchone.return_value = None
+        cancel_connection = Mock(); cancel_connection.cursor.return_value = cancel_cursor
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.consumer, "db", return_value=cancel_connection):
+                cancel.do_POST()
+        self.assertEqual(cancel.responses, [(409, {"updated": False})])
+        cancel_sql, cancel_params = cancel_cursor.execute.call_args.args
+        self.assertIn("c.store_public_id IN", cancel_sql)
+        self.assertEqual(cancel_params, ("42", "consumer-internal-unit", "store-one", "store-two"))
+        cancel_connection.rollback.assert_called_once()
+
+    def test_business_internal_guest_checks_config_and_each_store_against_allowlist(self):
+        handler = _handler(self.merchant.Handler, "/")
+        with patch.dict(os.environ, self._internal_env(), clear=True):
+            context = self.merchant._internal_guest_context(handler, "business")
+            self.assertEqual(context["business_account_id"], "business-internal-unit")
+            self.assertEqual(context["store_public_ids"], ["store-one", "store-two"])
+        with patch.dict(os.environ, self._internal_env(), clear=True):
+            handler._internal_guest_store_public_ids = ["store-one", "store-two"]
+            cursor = Mock(); cursor.fetchone.return_value = None
+            self.assertIsNone(self.merchant.Handler._owned_store(handler, cursor, "business-internal-unit", "outside"))
+            cursor.execute.assert_not_called()
+
+    def test_business_internal_routes_resolve_configured_account_without_fabricated_token(self):
+        handler = _handler(self.merchant.Handler, "/api/v1/business/stores/store-one/coupons")
+        cursor = Mock(); cursor.fetchone.return_value = None
+        connection = Mock(); connection.cursor.return_value = cursor
+        with patch.dict(os.environ, self._internal_env(), clear=True):
+            with patch.object(self.merchant, "db", return_value=connection):
+                handler.do_GET()
+        self.assertEqual(handler.responses[0][0], 404)
+        sql, params = cursor.execute.call_args.args
+        self.assertEqual(params, ("business-internal-unit", "store-one"))
+        self.assertIn("business_account_id = %s", sql)
+
+        invalid = _handler(self.merchant.Handler, "/api/v1/business/stores/store-one/coupons",
+                           {"Authorization": "Bearer invalid"})
+        with patch.dict(os.environ, self._internal_env(), clear=True):
+            with patch.object(self.merchant, "db") as database:
+                invalid.do_GET()
+        self.assertEqual(invalid.responses[0][0], 401)
+        database.assert_not_called()
+
+    def test_dashboard_internal_runtime_mode_store_dto_and_aggregate_are_allowlisted(self):
+        env = self._internal_env()
+        runtime = _handler(self.dashboard.Handler, "/api/v1/dashboard/runtime-mode")
+        with patch.dict(os.environ, env, clear=True):
+            runtime.do_GET()
+        self.assertEqual(runtime.responses, [(200, {
+            "mode": "internal", "loginRequired": False,
+            "storePublicIds": ["store-one", "store-two"],
+        })])
+
+        store_rows = [[json.dumps({
+            "storePublicId": "store-one", "name": "Unit Store", "industry": "cafe",
+            "phone": "010-0000-0000", "status": "ACTIVE", "roadAddress": "Unit address",
+        })]]
+        stores = _handler(self.dashboard.Handler, "/api/v1/dashboard/stores/")
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.dashboard, "query_ro", return_value=store_rows) as query_ro:
+                stores.do_GET()
+        self.assertEqual(stores.responses[0][0], 200)
+        self.assertEqual(stores.responses[0][1]["stores"][0]["storePublicId"], "store-one")
+        sql = query_ro.call_args.args[0]
+        self.assertIn("status='ACTIVE'", sql)
+        self.assertIn("IN (", sql)
+
+        invalid_store_request = _handler(
+            self.dashboard.Handler, "/api/v1/dashboard/stores",
+            {"Authorization": "Bearer invalid"},
+        )
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.dashboard, "query_ro") as query_ro:
+                invalid_store_request.do_GET()
+        self.assertEqual(invalid_store_request.responses, [(401, {"error": "unauthorized"})])
+        query_ro.assert_not_called()
+
+        aggregate = _handler(self.dashboard.Handler,
+            "/api/v1/dashboard/stores/store-one/coupons/aggregate")
+        with patch.dict(os.environ, env, clear=True):
+            with patch.object(self.dashboard, "query_ro", side_effect=[["store-one"], []]) as query_ro:
+                aggregate.do_GET()
+        self.assertEqual(aggregate.responses, [(200, {"coupons": []})])
+        aggregate_sql = query_ro.call_args_list[1].args[0]
+        self.assertIn("c.store_public_id=", aggregate_sql)
+        self.assertNotIn("c.merchant_ref", aggregate_sql)
+
+    def test_dashboard_internal_runtime_external_and_invalid_bearer_no_fallback(self):
+        runtime = _handler(self.dashboard.Handler, "/api/v1/dashboard/runtime-mode")
+        with patch.dict(os.environ, {"APP_ENV": "internal", "DB_NAME": "other-db"}, clear=True):
+            runtime.do_GET()
+        self.assertEqual(runtime.responses, [(200, {
+            "mode": "external", "loginRequired": True, "storePublicIds": [],
+        })])
+
+        mismatch_runtime = _handler(self.dashboard.Handler, "/api/v1/dashboard/runtime-mode")
+        mismatch_env = self._internal_env(DB_NAME="other-db")
+        with patch.dict(os.environ, mismatch_env, clear=True):
+            mismatch_runtime.do_GET()
+        self.assertEqual(mismatch_runtime.responses, [(200, {
+            "mode": "external", "loginRequired": True, "storePublicIds": [],
+        })])
+
+        aggregate = _handler(self.dashboard.Handler,
+            "/api/v1/dashboard/stores/store-one/coupons/aggregate",
+            {"Authorization": "Bearer invalid"})
+        with patch.dict(os.environ, self._internal_env(), clear=True):
+            with patch.object(self.dashboard, "query_ro") as query_ro:
+                aggregate.do_GET()
+        self.assertEqual(aggregate.responses[0][0], 401)
+        query_ro.assert_not_called()
+
+    def test_phone_verification_contract_never_calls_provider_outside_production(self):
+        from datetime import date
+        from consumer.phone_verification import PhoneVerificationAdapter, calculate_age
+
+        provider = Mock()
+        adapter = PhoneVerificationAdapter(provider)
+        for env_name, enabled in (("internal", "true"), ("staging", "true"),
+                                  ("production", "false")):
+            with self.subTest(app_env=env_name, enabled=enabled):
+                with patch.dict(os.environ, {
+                    "APP_ENV": env_name, "PHONE_VERIFICATION_ENABLED": enabled,
+                    "PHONE_VERIFICATION_PROVIDER": "unit-provider",
+                }, clear=True):
+                    with self.assertRaises(RuntimeError):
+                        adapter.verify({"phoneNumber": "01000000000"})
+        provider.assert_not_called()
+
+        production_env = {
+            "APP_ENV": "production", "PHONE_VERIFICATION_ENABLED": "true",
+            "PHONE_VERIFICATION_PROVIDER": "unit-provider",
+        }
+        with patch.dict(os.environ, production_env, clear=True):
+            with self.assertRaisesRegex(ValueError, "location_and_personal_data_consent_required"):
+                adapter.verify({"phoneNumber": "01000000000"})
+            provider.assert_not_called()
+            approved_request = {
+                "phoneNumber": "01000000000",
+                "locationConsent": {
+                    "status": "GRANTED", "consentedAt": "2027-01-02T00:00:00Z", "version": "v1",
+                },
+                "personalDataConsent": {
+                    "status": "GRANTED", "consentedAt": "2027-01-02T00:00:00Z", "version": "v1",
+                },
+            }
+            self.assertEqual(adapter.verify(approved_request), provider.return_value)
+            provider.assert_called_once_with(approved_request)
+            verified_provider = Mock(return_value={"birthDate": "2000-01-02", "age": 18})
+            verified_adapter = PhoneVerificationAdapter(verified_provider)
+            with patch("consumer.phone_verification.calculate_age", return_value=27) as age_calc:
+                verified = verified_adapter.verify(approved_request)
+            self.assertEqual(verified["age"], 27)
+            age_calc.assert_called_once_with("2000-01-02")
+
+        contract = PhoneVerificationAdapter.empty_contract()
+        self.assertIsNone(contract["phoneNumber"])
+        self.assertIsNone(contract["birthDate"])
+        self.assertIsNone(contract["ciHash"])
+        self.assertEqual(contract["locationConsent"]["status"], "UNKNOWN")
+        self.assertEqual(contract["personalDataConsent"]["status"], "UNKNOWN")
+        self.assertIsNone(contract["locationConsent"]["consentedAt"])
+        self.assertIsNone(contract["personalDataConsent"]["consentedAt"])
+        reference = date(2027, 1, 2)
+        self.assertEqual(calculate_age("2000-01-02", as_of=reference), 27)
+        self.assertEqual(calculate_age("2000-01-03", as_of=reference), 26)
+        self.assertEqual(calculate_age("2000-02-29", as_of=date(2027, 3, 1)), 27)
+        with self.assertRaisesRegex(ValueError, "invalid_birth_date"):
+            calculate_age("2000-2-29", as_of=reference)
+        with self.assertRaisesRegex(ValueError, "birth_date_in_future"):
+            calculate_age("2027-01-03", as_of=reference)
 
 
 if __name__ == "__main__":
